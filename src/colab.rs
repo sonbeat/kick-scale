@@ -474,7 +474,7 @@ fn report(l: &str, step: &mut dyn FnMut(&str, f32)) -> Option<Value> {
     let p = v["p"].as_f64().unwrap_or(0.0) as f32;
     match v["s"].as_str()? {
         "setup" => step("Cài SeedVR2", p),
-        "model" if p > 0.0 => step("Tải model", p),
+        "model" if p > 0.0 => step(if v["vae"] == true { "Tải VAE" } else { "Tải model" }, p),
         "model" => step("Nạp model", 0.0),
         "run" => step(&v["left"].as_f64().map_or("Đang nâng".into(), |s| format!("Đang nâng · {}", left(s))), p),
         "done" | "error" => return Some(v),

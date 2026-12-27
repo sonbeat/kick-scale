@@ -578,25 +578,31 @@ impl App {
     fn download_modal(&mut self, ctx: &Context) {
         let loading = self.q.iter().enumerate().filter(|(_, q)| q.rx.is_some()).find_map(|(t, q)| {
             q.items.iter().find_map(|i| match &i.status {
-                Status::Download(f) => Some((t, *f)),
-                Status::Step(s, f) if s == "Tải model" => Some((t, *f)),
+                Status::Download(f) => Some((t, *f, false)),
+                Status::Step(s, f) if s.starts_with("Tải ") => Some((t, *f, s == "Tải VAE")),
                 _ => None,
             })
         });
-        let Some((t, f)) = loading else { return };
-        let name = if t == 0 { MODELS[self.prefs.model].name.to_string() } else { colab::MODELS[self.video_model()].0.to_string() };
+        let Some((t, f, vae)) = loading else { return };
+        // video tải 2 file, % theo từng file
+        let name = match (t, vae) {
+            (0, _) => MODELS[self.prefs.model].name.to_string(),
+            (_, false) => format!("{} · file 1/2", colab::MODELS[self.video_model()].0),
+            (_, true) => "VAE · file 2/2".into(),
+        };
+        let place = if t == 1 && !self.local() { "tải trên máy Colab" } else { "chỉ tải lần đầu" };
         let frame = Frame::new().fill(pal().surface).stroke(Stroke::new(1.0, pal().outline)).corner_radius(12).inner_margin(Margin::same(24));
         Modal::new(Id::unique("download")).backdrop_color(Color32::from_black_alpha(150)).frame(frame).show(ctx, |ui| {
             ui.set_width(380.0);
             ui.label(RichText::new("Đang tải model").font(semibold(20.0)).color(pal().text));
             ui.add_space(6.0);
-            ui.label(RichText::new(format!("{name} · chỉ tải lần đầu")).font(regular(14.0)).color(pal().muted));
+            ui.label(RichText::new(format!("{name} · {place}")).font(regular(14.0)).color(pal().muted));
             ui.add_space(16.0);
             let (r, _) = ui.allocate_exact_size(vec2(380.0, 8.0), Sense::hover());
             ui.painter().rect_filled(r, 4, pal().field);
             ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * f.clamp(0.0, 1.0), r.height())), 4, pal().accent);
             ui.add_space(8.0);
-            ui.label(RichText::new(format!("{:.0}%", f * 100.0)).font(medium(14.0)).color(pal().text));
+            ui.label(RichText::new(if f < 1.0 { format!("{:.0}%", (f * 100.0).floor()) } else { "100% · đang kiểm tra file…".into() }).font(medium(14.0)).color(pal().text));
             ui.add_space(12.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui::button(ui, "Huỷ", Kind::Ghost).clicked() {
