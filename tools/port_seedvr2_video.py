@@ -8,7 +8,7 @@ NUMZ = os.path.join(ROOT, "numz")
 OUT = os.path.join(ROOT, "out")
 IMG = os.path.join(ROOT, "img")
 CK = os.path.join(ROOT, "ckpt")
-COMMIT = "f7362118e8d56a0dcb96825a3e5da7ebf8d42b6c"
+COMMIT = "f7362118d67db1045f4374428a0f5c814c7d0b7a"
 TXT, HD = 58, 128
 DIT_IN = ["vid", "idx0", "mask0", "inv0", "cos0", "sin0", "idx1", "mask1", "inv1", "cos1", "sin1"]
 
