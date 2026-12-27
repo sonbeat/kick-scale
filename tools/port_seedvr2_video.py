@@ -10,6 +10,7 @@ IMG = os.path.join(ROOT, "img")
 CK = os.path.join(ROOT, "ckpt")
 COMMIT = "f7362118d67db1045f4374428a0f5c814c7d0b7a"
 TXT, HD = 58, 128
+SCALE = 0.9152
 DIT_IN = ["vid", "idx0", "mask0", "inv0", "cos0", "sin0", "idx1", "mask1", "inv1", "cos1", "sin1"]
 
 
@@ -177,13 +178,19 @@ def win_inputs(t, h, w):
 
 
 def check_dit():
-    import torch
+    import torch, gc, shutil
     from safetensors.torch import load_file
     cfg, create_object, _ = numz()
     txt = torch.load(os.path.join(NUMZ, "pos_emb.pt"), map_location="cpu", weights_only=True).float()
     rng = np.random.default_rng(0)
     cases = [(1, 32, 48), (3, 48, 32), (5, 32, 48)]
-    vids = [rng.standard_normal((t, h, w, 33)).astype(np.float32) for t, h, w in cases]
+    enc = session(os.path.join(OUT, "vae_enc_video.onnx"))
+    vids = []
+    for t, h, w in cases:
+        lat = enc.run(None, {"x": clip(4 * t - 3, 8 * h, 8 * w).numpy()})[0][0, :16].transpose(1, 2, 3, 0) * SCALE
+        vids.append(np.concatenate([rng.standard_normal(lat.shape), lat, np.ones((t, h, w, 1))], -1).astype(np.float32))
+    del enc
+    gc.collect()
     with torch.device("meta"):
         ref = create_object(cfg.dit.model)
     ref.load_state_dict(load_file(os.path.join(CK, "seedvr2_ema_3b_fp16.safetensors"), device="cuda"), assign=True)
@@ -199,16 +206,29 @@ def check_dit():
                     txt_shape=torch.tensor([[txt.shape[0]]], device="cuda"), timestep=torch.tensor([1000.0], device="cuda"))
         want.append(o.vid_sample.reshape(t, h, w, -1).float().cpu().numpy())
     del ref
+    gc.collect()
     torch.cuda.empty_cache()
-    import shutil
     link = os.path.join(OUT, "dit.onnx.data")
     if not os.path.exists(link):
         shutil.move(os.path.join(IMG, "dit.onnx.data"), link)
+    shutil.copy(os.path.join(IMG, "dit.onnx"), os.path.join(OUT, "dit_img.onnx"))
+    feeds = [dict(zip(DIT_IN, [vid] + win_inputs(t, h // 2, w // 2))) for (t, h, w), vid in zip(cases, vids)]
+    one = session(os.path.join(OUT, "dit_img.onnx")).run(None, feeds[0])[0]
+    gc.collect()
     s = session(os.path.join(OUT, "dit_video.onnx"))
-    for (t, h, w), vid, ref_v in zip(cases, vids, want):
-        v = s.run(None, dict(zip(DIT_IN, [vid] + win_inputs(t, h // 2, w // 2))))[0]
+    got = [s.run(None, f)[0] for f in feeds]
+    del s
+    gc.collect()
+    print("dit video vs image graph, 1 frame:", float(np.abs(got[0] - one).max()))
+    dec = session(os.path.join(OUT, "vae_dec_video.onnx"))
+
+    def image(vid, v):
+        z = ((vid[..., :16] - v) / SCALE).transpose(3, 0, 1, 2)[None].astype(np.float32)
+        return dec.run(None, {"z": z})[0]
+
+    for case, vid, v, ref_v in zip(cases, vids, got, want):
         rel = float(np.abs(v - ref_v).mean() / np.abs(ref_v).mean())
-        print("dit", (t, h, w), v.shape, "rel_err", round(rel, 4), "corr", round(float(np.corrcoef(v.ravel(), ref_v.ravel())[0, 1]), 5), flush=True)
+        print("dit", case, v.shape, "rel_err", round(rel, 4), "img_psnr", round(psnr(image(vid, v), image(vid, ref_v)), 1), flush=True)
 
 
 if __name__ == "__main__":
