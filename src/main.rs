@@ -76,6 +76,10 @@ struct Preview {
     tex: [TextureHandle; 2],
     /// tâm vùng đang xem, theo UV
     at: Pos2,
+    /// 0 toàn khung, 1 phóng 100%
+    zoom: usize,
+    /// ảnh ghép 2 khung đủ cỡ
+    path: PathBuf,
 }
 
 /// Ảnh ghép của worker → 2 texture
@@ -86,7 +90,7 @@ fn load_pair(ctx: &Context, path: &Path) -> Option<Preview> {
         let part = image::imageops::crop_imm(&img, x, 0, w, h).to_image();
         ctx.load_texture(name, ColorImage::from_rgba_unmultiplied([w as usize, h as usize], part.as_raw()), TextureOptions::LINEAR)
     };
-    Some(Preview { tex: [half(0, "before"), half(w, "after")], at: pos2(0.5, 0.5) })
+    Some(Preview { tex: [half(0, "before"), half(w, "after")], at: pos2(0.5, 0.5), zoom: 0, path: path.into() })
 }
 
 enum Shot {
@@ -196,6 +200,12 @@ fn open(p: &Path) {
     let _ = std::process::Command::new("open").arg(p).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
     let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+}
+
+/// Mở bằng app mặc định
+fn view(p: &Path) {
+    let app = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let _ = std::process::Command::new(app).arg(p).spawn();
 }
 
 fn reveal(p: &Path) {
@@ -716,16 +726,21 @@ impl App {
         let (mut close, mut run, mut other) = (false, false, false);
         let frame = Frame::new().fill(pal().surface).stroke(Stroke::new(1.0, pal().outline)).corner_radius(12).inner_margin(Margin::same(20));
         let r = Modal::new(Id::unique("preview")).backdrop_color(Color32::from_black_alpha(150)).frame(frame).show(ctx, |ui| {
-            ui.set_width(480.0);
+            let screen = ui.ctx().content_rect().size();
+            let (w, h) = ((screen.x - 80.0).min(1200.0), screen.y - 200.0);
+            ui.set_width(w);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Xem thử").font(semibold(20.0)).color(pal().text));
+                ui.add_space(12.0);
+                ui.allocate_ui(vec2(200.0, 40.0), |ui| ui::pills(ui, &["Toàn khung", "100%"], &mut v.zoom));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = ui::icon_button(ui, icon::X, 30.0).clicked());
             });
             ui.add_space(10.0);
-            let (rect, resp) = ui.allocate_exact_size(vec2(480.0, 360.0), Sense::drag());
-            // điểm ảnh 1:1 để thấy đúng độ nét
             let full = v.tex[1].size_vec2();
-            let ppp = ui.ctx().pixels_per_point();
+            let box_size = if v.zoom == 0 { full * (w / full.x).min(h / full.y) } else { vec2(w, h) };
+            let (rect, resp) = ui.vertical_centered(|ui| ui.allocate_exact_size(box_size, Sense::drag())).inner;
+            // 100% = điểm ảnh 1:1
+            let ppp = if v.zoom == 0 { full.x / rect.width() } else { ui.ctx().pixels_per_point() };
             let size = vec2((rect.width() * ppp / full.x).min(1.0), (rect.height() * ppp / full.y).min(1.0));
             v.at -= resp.drag_delta() * ppp / full;
             v.at = v.at.clamp((size / 2.0).to_pos2(), (vec2(1.0, 1.0) - size / 2.0).to_pos2());
@@ -747,6 +762,9 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 run = ui::button_w(ui, "Chạy cả video", Kind::Primary, 140.0).clicked();
                 other = ui::button(ui, "Khung khác", Kind::Ghost).clicked();
+                if ui::button(ui, "Mở ảnh", Kind::Ghost).clicked() {
+                    view(&v.path);
+                }
                 close |= ui::button(ui, "Đóng", Kind::Ghost).clicked();
             });
         });
