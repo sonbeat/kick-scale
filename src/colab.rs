@@ -28,6 +28,8 @@ pub const MODELS: [(&str, &str, &str, u64); 2] = [
 ];
 /// Đang giữ máy Colab
 static OPEN: AtomicBool = AtomicBool::new(false);
+/// Loại máy đang giữ
+static HELD: AtomicUsize = AtomicUsize::new(0);
 /// Cạnh ngắn của video ra
 pub const SIZES: [(&str, u32); 3] = [("1080p", 1080), ("2K · 1440p", 1440), ("4K · 2160p", 2160)];
 
@@ -239,6 +241,13 @@ fn close() -> Result<()> {
     run(&["stop", "-s", SESSION], "", &AtomicBool::new(false), &mut |_| {})
 }
 
+/// Xem thử xong mà không chạy: trả máy
+pub fn release() {
+    if OPEN.load(Relaxed) {
+        std::thread::spawn(close);
+    }
+}
+
 /// Lúc thoát app: trả máy Colab, không chờ
 pub fn close_detached() {
     if !OPEN.load(Relaxed) {
@@ -260,6 +269,8 @@ pub struct Job {
     pub gpu: usize,
     pub size: usize,
     pub out: Option<PathBuf>,
+    /// chỉ nâng 1 khung để xem thử
+    pub preview: bool,
 }
 
 pub fn spawn(job: Job, tx: mpsc::Sender<Msg>, cancel: Arc<AtomicBool>, wake: impl Fn() + Send + 'static) {
@@ -271,8 +282,9 @@ pub fn spawn(job: Job, tx: mpsc::Sender<Msg>, cancel: Arc<AtomicBool>, wake: imp
         let step = |i: usize, t: &str, f: f32| send(Msg::Item(i, Status::Step(t.into(), f)));
         let first = job.items[0].0;
         let mut prep = |t: &str| step(first, t, 0.0);
-        let r = if job.local { venv(&cancel, &mut prep) } else { open(GPUS[job.gpu].1, &cancel, &mut prep) };
+        let r = if job.local { venv(&cancel, &mut prep) } else { open(job.gpu, &cancel, &mut prep) };
         let fail = r.err().map(|e| format!("{e:#}"));
+        let mut ok = fail.is_none();
         for (k, (i, path)) in job.items.iter().enumerate() {
             if cancel.load(Relaxed) {
                 send(Msg::Item(*i, Status::Wait));
@@ -283,14 +295,15 @@ pub fn spawn(job: Job, tx: mpsc::Sender<Msg>, cancel: Arc<AtomicBool>, wake: imp
                 None if job.local => here(path, &job, &cancel, &mut |t, f| step(*i, t, f)),
                 None => one(&format!("v{k}"), path, &job, &cancel, &mut |t, f| step(*i, t, f)),
             };
+            ok &= r.is_ok();
             send(Msg::Item(*i, match r {
                 Ok(p) => Status::Done(p),
                 Err(_) if cancel.load(Relaxed) => Status::Wait,
                 Err(e) => Status::Err(format!("{e:#}")),
             }));
         }
-        // trả máy để không tốn compute unit
-        if !job.local && fail.as_deref() != Some(NEED_LOGIN) {
+        // trả máy để không tốn compute unit; xem thử thì giữ để chạy tiếp
+        if !job.local && fail.as_deref() != Some(NEED_LOGIN) && !(job.preview && ok) {
             close().ok();
         }
         send(Msg::Finished);
@@ -312,11 +325,50 @@ fn venv(cancel: &AtomicBool, step: &mut dyn FnMut(&str)) -> Result<()> {
     Ok(())
 }
 
+/// ffmpeg lấy qua uv, tải ở lần đầu
+pub fn ffmpeg() -> Result<PathBuf> {
+    ensure_uv()?;
+    let mut c = Command::new(uv());
+    c.args(["run", "--quiet", "--no-project", "--python", "3.12", "--exclude-newer", FREEZE, "--with", "imageio-ffmpeg", "python", "-c", "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"]);
+    let mut out = PathBuf::new();
+    let (ok, text) = pump(c, Some(""), &AtomicBool::new(false), &mut |l| out = l.trim().into())?;
+    if !ok {
+        bail!(explain(&text));
+    }
+    Ok(out)
+}
+
+/// Giây, từ chữ của ffmpeg -i
+fn seconds(text: &str) -> f64 {
+    let t = text.split_once("Duration: ").and_then(|(_, t)| t.split(',').next());
+    t.and_then(|t| t.trim().split(':').try_fold(0.0, |a, x| x.parse::<f64>().ok().map(|x| a * 60.0 + x))).unwrap_or(0.0)
+}
+
+pub fn duration(ff: &Path, path: &Path) -> f64 {
+    let mut c = Command::new(ff);
+    c.args(["-hide_banner", "-i"]).arg(path);
+    hide(&mut c).output().map_or(0.0, |o| seconds(&String::from_utf8_lossy(&o.stderr)))
+}
+
+/// 1 khung ở giây at, PNG; width để thu nhỏ
+pub fn frame(ff: &Path, path: &Path, at: f64, width: Option<u32>) -> Result<Vec<u8>> {
+    let mut c = Command::new(ff);
+    c.args(["-v", "error", "-ss", &at.max(0.0).to_string(), "-i"]).arg(path).args(["-frames:v", "1"]);
+    if let Some(w) = width {
+        c.args(["-vf", &format!("scale=min({w}\\,iw):-2")]);
+    }
+    let o = hide(&mut c).args(["-f", "image2pipe", "-c:v", "png", "-"]).output()?;
+    if o.stdout.is_empty() {
+        bail!("Không lấy được khung hình");
+    }
+    Ok(o.stdout)
+}
+
 /// Nâng 1 video ngay trên máy này
 fn here(path: &Path, job: &Job, cancel: &AtomicBool, step: &mut dyn FnMut(&str, f32)) -> Result<PathBuf> {
     let dst = target(path, job)?;
     let part = PathBuf::from(format!("{}.part", dst.display()));
-    let j = json!({ "id": "job", "src": path, "dst": part, "model": MODELS[job.model].1, "short": SIZES[job.size].1 }).to_string();
+    let j = json!({ "id": "job", "src": path, "dst": part, "model": MODELS[job.model].1, "short": SIZES[job.size].1, "preview": job.preview as u8 }).to_string();
     let mut c = Command::new(home().join(if cfg!(windows) { "py/Scripts/python.exe" } else { "py/bin/python" }));
     c.arg("-u").arg(home().join("ks_worker.py")).arg(j);
     c.env("PYTHONUTF8", "1").env("KS_ROOT", home()).env("KS_MODELS", weights()).env("KS_UV", uv()).env("KS_FREEZE", FREEZE);
@@ -333,17 +385,22 @@ fn here(path: &Path, job: &Job, cancel: &AtomicBool, step: &mut dyn FnMut(&str, 
     r.map(|_| dst)
 }
 
-fn open(gpu: &str, cancel: &AtomicBool, step: &mut dyn FnMut(&str)) -> Result<()> {
+fn open(gpu: usize, cancel: &AtomicBool, step: &mut dyn FnMut(&str)) -> Result<()> {
     step("Chuẩn bị");
     ensure_uv()?;
     let py = dir().join("ks_worker.py");
     std::fs::write(&py, include_str!("../colab/ks_worker.py"))?;
+    let send = || run(&["upload", "-s", SESSION, &py.to_string_lossy(), "content/ks_worker.py"], "", cancel, &mut |_| {});
+    if OPEN.load(Relaxed) && HELD.load(Relaxed) == gpu && send().is_ok() {
+        return Ok(());
+    }
     step("Mở máy Colab");
     close().ok();
     // không ngắt giữa chừng, kẻo máy mở rồi mà app không biết
     OPEN.store(true, Relaxed);
-    run(&["new", "-s", SESSION, "--gpu", gpu], "", &AtomicBool::new(false), &mut |_| {})?;
-    run(&["upload", "-s", SESSION, &py.to_string_lossy(), "content/ks_worker.py"], "", cancel, &mut |_| {})
+    HELD.store(gpu, Relaxed);
+    run(&["new", "-s", SESSION, "--gpu", GPUS[gpu].1], "", &AtomicBool::new(false), &mut |_| {})?;
+    send()
 }
 
 /// Chạy f cho từng mảnh, 4 luồng, mỗi mảnh thử tối đa 3 lần
@@ -401,6 +458,10 @@ fn left(secs: f64) -> String {
 
 /// File ra
 fn target(path: &Path, job: &Job) -> Result<PathBuf> {
+    if job.preview {
+        std::fs::create_dir_all(dir())?;
+        return Ok(dir().join("preview.png"));
+    }
     let out = job.out.clone().unwrap_or_else(|| path.parent().map(Path::to_path_buf).unwrap_or_default());
     std::fs::create_dir_all(&out)?;
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
@@ -428,7 +489,7 @@ fn one(id: &str, path: &Path, job: &Job, cancel: &AtomicBool, step: &mut dyn FnM
         bail!("File rỗng");
     }
     let parts = size.div_ceil(PART) as usize;
-    let j = json!({ "id": id, "parts": parts, "size": size, "model": MODELS[job.model].1, "short": SIZES[job.size].1 }).to_string();
+    let j = json!({ "id": id, "parts": parts, "size": size, "model": MODELS[job.model].1, "short": SIZES[job.size].1, "preview": job.preview as u8 }).to_string();
     step("Gửi video", 0.0);
     worker(&format!("prepare({j})"), cancel, &mut |_| {})?;
     let tmp = dir().join("tmp");
@@ -515,6 +576,12 @@ mod tests {
         assert!(report(r#"KS {"s":"run","p":0.5,"left":61}"#, &mut step).is_none());
         assert_eq!(report(r#"KS {"s":"error","e":"x"}"#, &mut step).unwrap()["e"], "x");
         assert_eq!(seen, vec![("Đang nâng · còn 2 phút".to_string(), 0.5)]);
+    }
+
+    #[test]
+    fn duration_parsed() {
+        assert_eq!(seconds("  Duration: 01:02:03.50, start: 0.0"), 3723.5);
+        assert_eq!(seconds("Duration: N/A, bitrate"), 0.0);
     }
 
     #[test]

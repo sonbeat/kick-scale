@@ -87,6 +87,24 @@ pub fn check(ui: &mut Ui, on: &mut bool, text: &str) -> Response {
     resp
 }
 
+/// Thanh kéo tự vẽ 0..1; true = vừa đổi
+pub fn slider(ui: &mut Ui, v: &mut f32) -> bool {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click_and_drag());
+    let track = Rect::from_center_size(r.center(), vec2(r.width() - 16.0, 4.0));
+    let old = *v;
+    if let Some(p) = resp.interact_pointer_pos() {
+        *v = ((p.x - track.left()) / track.width()).clamp(0.0, 1.0);
+    }
+    let x = track.left() + *v * track.width();
+    ui.painter().rect_filled(track, 2, pal().field_border);
+    ui.painter().rect_filled(Rect::from_min_max(track.min, pos2(x, track.max.y)), 2, pal().accent);
+    ui.painter().circle_filled(pos2(x, r.center().y), 8.0, pal().accent);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    *v != old
+}
+
 /// Ô nhập số tự vẽ; gõ số hợp lệ thì nhận ngay, rời ô thì kẹp về min..max
 pub fn number(ui: &mut Ui, id: Id, v: &mut u32, min: u32, max: u32, suffix: &str) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());

@@ -56,6 +56,8 @@ const NOUN: [&str; 2] = ["ảnh", "video"];
 #[derive(Default)]
 struct Queue {
     items: Vec<Item>,
+    /// lượt đang chạy là xem thử
+    preview: bool,
     rx: Option<mpsc::Receiver<Msg>>,
     cancel: Arc<AtomicBool>,
 }
@@ -69,8 +71,108 @@ struct Login {
     err: Option<String>,
 }
 
+struct Preview {
+    /// gốc, đã nâng
+    tex: [TextureHandle; 2],
+    /// tâm vùng đang xem, theo UV
+    at: Pos2,
+}
+
+/// Ảnh ghép của worker → 2 texture
+fn load_pair(ctx: &Context, path: &Path) -> Option<Preview> {
+    let img = image::open(path).ok()?.to_rgba8();
+    let (w, h) = (img.width() / 2, img.height());
+    let half = |x: u32, name: &str| {
+        let part = image::imageops::crop_imm(&img, x, 0, w, h).to_image();
+        ctx.load_texture(name, ColorImage::from_rgba_unmultiplied([w as usize, h as usize], part.as_raw()), TextureOptions::LINEAR)
+    };
+    Some(Preview { tex: [half(0, "before"), half(w, "after")], at: pos2(0.5, 0.5) })
+}
+
+enum Shot {
+    Ready(PathBuf, f64),
+    Frame(ColorImage),
+    Err(String),
+}
+
+/// Chọn khung xem thử
+struct Scrub {
+    path: PathBuf,
+    open: bool,
+    /// vị trí 0..1
+    at: f32,
+    want: mpsc::Sender<f32>,
+    got: mpsc::Receiver<Shot>,
+    ff: PathBuf,
+    dur: f64,
+    tex: Option<TextureHandle>,
+    err: String,
+}
+
+impl Scrub {
+    fn new(ctx: &Context, path: PathBuf) -> Self {
+        let (want, asked) = mpsc::channel::<f32>();
+        let (send, got) = mpsc::channel();
+        want.send(0.5).ok();
+        let (ctx, p) = (ctx.clone(), path.clone());
+        std::thread::spawn(move || {
+            let put = |s: Shot| {
+                send.send(s).ok();
+                ctx.request_repaint();
+            };
+            let ff = match colab::ffmpeg() {
+                Ok(f) => f,
+                Err(e) => return put(Shot::Err(e.to_string())),
+            };
+            let dur = colab::duration(&ff, &p);
+            put(Shot::Ready(ff.clone(), dur));
+            while let Ok(mut at) = asked.recv() {
+                while let Ok(v) = asked.try_recv() {
+                    at = v;
+                }
+                let img = colab::frame(&ff, &p, seek(at, dur), Some(960)).and_then(|b| Ok(image::load_from_memory(&b)?.to_rgba8()));
+                put(match img {
+                    Ok(i) => Shot::Frame(ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], i.as_raw())),
+                    Err(e) => Shot::Err(e.to_string()),
+                });
+            }
+        });
+        Self { path, open: true, at: 0.5, want, got, ff: PathBuf::new(), dur: 0.0, tex: None, err: String::new() }
+    }
+
+    fn poll(&mut self, ctx: &Context) {
+        while let Ok(s) = self.got.try_recv() {
+            match s {
+                Shot::Ready(ff, dur) => (self.ff, self.dur) = (ff, dur),
+                Shot::Frame(i) => {
+                    self.tex = Some(ctx.load_texture("scrub", i, TextureOptions::LINEAR));
+                    self.err.clear();
+                }
+                Shot::Err(e) => self.err = e,
+            }
+        }
+    }
+
+    /// Khung gốc đủ cỡ ra file tạm
+    fn still(&self) -> anyhow::Result<PathBuf> {
+        let dst = std::env::temp_dir().join("kickscale-frame.png");
+        std::fs::write(&dst, colab::frame(&self.ff, &self.path, seek(self.at, self.dur), None)?)?;
+        Ok(dst)
+    }
+}
+
+fn seek(at: f32, dur: f64) -> f64 {
+    (at as f64 * dur).min(dur - 0.1).max(0.0)
+}
+
+fn clock(s: f64) -> String {
+    format!("{:02}:{:02}", s as u64 / 60, s as u64 % 60)
+}
+
 struct App {
     prefs: Prefs,
+    scrub: Option<Scrub>,
+    preview: Option<Preview>,
     out_dir: String,
     to_source: bool,
     /// hàng đợi ảnh, video
@@ -117,7 +219,7 @@ impl App {
         prefs.vres = prefs.vres.min(colab::SIZES.len() - 1);
         prefs.vmodel = prefs.vmodel.min(colab::MODELS.len() - 1);
         prefs.place = prefs.place.min(1);
-        let mut app = App { out_dir: prefs.out_dir.clone(), to_source: prefs.to_source, prefs, q: Default::default(), login: None, settings: std::env::var_os("KICKSCALE_SETTINGS").is_some(), upd: update::Updater::new(), result: vec![] };
+        let mut app = App { scrub: None, preview: None, out_dir: prefs.out_dir.clone(), to_source: prefs.to_source, prefs, q: Default::default(), login: None, settings: std::env::var_os("KICKSCALE_SETTINGS").is_some(), upd: update::Updater::new(), result: vec![] };
         app.upd.check(&cc.egui_ctx, true);
         app.add(std::env::args().skip(1).map(PathBuf::from));
         app
@@ -162,8 +264,10 @@ impl App {
         self.login = Some(Login { rx: Some(colab::login(move || c.request_repaint())), ..Default::default() });
     }
 
-    fn start(&mut self, ctx: &Context) {
-        if !self.to_source && self.out_dir.is_empty() {
+    /// still: chỉ nâng 1 khung để xem thử
+    fn start(&mut self, ctx: &Context, still: Option<PathBuf>) {
+        let preview = still.is_some();
+        if !preview && !self.to_source && self.out_dir.is_empty() {
             self.pick_out();
             if self.out_dir.is_empty() {
                 return;
@@ -174,7 +278,14 @@ impl App {
         let (local, model) = (self.local(), self.video_model());
         let q = &mut self.q[tab];
         let all_done = q.items.iter().all(|i| matches!(i.status, Status::Done(_)));
-        let items: Vec<(usize, PathBuf)> = q.items.iter().enumerate().filter(|(_, i)| all_done || !matches!(i.status, Status::Done(_))).map(|(k, i)| (k, i.path.clone())).collect();
+        let mut items: Vec<(usize, PathBuf)> = q.items.iter().enumerate().filter(|(_, i)| all_done || !matches!(i.status, Status::Done(_))).map(|(k, i)| (k, i.path.clone())).collect();
+        if let Some(s) = still {
+            items.truncate(1);
+            if let Some(i) = items.first_mut() {
+                i.1 = s;
+            }
+        }
+        q.preview = preview;
         if items.is_empty() {
             return;
         }
@@ -190,11 +301,11 @@ impl App {
         if tab == 0 {
             engine::spawn(engine::Job { items, model: self.prefs.model, res, format: self.prefs.format, out }, tx, q.cancel.clone(), wake);
         } else {
-            colab::spawn(colab::Job { items, local, model, gpu: self.prefs.gpu, size: self.prefs.vres, out }, tx, q.cancel.clone(), wake);
+            colab::spawn(colab::Job { items, local, model, gpu: self.prefs.gpu, size: self.prefs.vres, out, preview }, tx, q.cancel.clone(), wake);
         }
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self, ctx: &Context) {
         for (t, q) in self.q.iter_mut().enumerate() {
             let Some(rx) = &q.rx else { continue };
             let mut finished = false;
@@ -208,6 +319,16 @@ impl App {
                 continue;
             }
             q.rx = None;
+            if q.preview {
+                for i in &mut q.items {
+                    if let Status::Done(d) = &i.status
+                        && d.extension().is_some_and(|e| e == "png")
+                    {
+                        self.preview = load_pair(ctx, d);
+                        i.status = Status::Wait;
+                    }
+                }
+            }
             let done: Vec<PathBuf> = q.items.iter().filter_map(|i| if let Status::Done(d) = &i.status { Some(d.clone()) } else { None }).collect();
             let errs: Vec<String> = q.items.iter().filter_map(|i| if let Status::Err(e) = &i.status { Some(e.clone()) } else { None }).filter(|e| e != engine::CANCELLED).collect();
             if errs.iter().any(|e| e == colab::NEED_LOGIN) {
@@ -439,7 +560,12 @@ impl App {
                     }
                 } else if !empty {
                     if ui::button_w(ui, "Bắt đầu", Kind::Primary, 140.0).clicked() {
-                        self.start(ui.ctx());
+                        self.start(ui.ctx(), None);
+                    }
+                    if tab == 1 && ui::button(ui, "Xem thử", Kind::Ghost).clicked() {
+                        let items = &self.q[1].items;
+                        let pick = items.iter().find(|i| !matches!(i.status, Status::Done(_))).or(items.first());
+                        self.scrub = pick.map(|i| Scrub::new(ui.ctx(), i.path.clone()));
                     }
                     if ui::button(ui, "Xoá danh sách", Kind::Ghost).clicked() {
                         self.q[tab].items.clear();
@@ -493,6 +619,112 @@ impl App {
         });
         if close || r.should_close() {
             self.result.pop();
+        }
+    }
+
+    fn scrub_modal(&mut self, ctx: &Context) {
+        let Some(s) = &mut self.scrub else { return };
+        if !s.open {
+            return;
+        }
+        s.poll(ctx);
+        let (mut close, mut run) = (false, false);
+        let frame = Frame::new().fill(pal().surface).stroke(Stroke::new(1.0, pal().outline)).corner_radius(12).inner_margin(Margin::same(20));
+        let r = Modal::new(Id::unique("scrub")).backdrop_color(Color32::from_black_alpha(150)).frame(frame).show(ctx, |ui| {
+            ui.set_width(480.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Chọn đoạn xem thử").font(semibold(20.0)).color(pal().text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = ui::icon_button(ui, icon::X, 30.0).clicked());
+            });
+            ui.add_space(10.0);
+            let (rect, _) = ui.allocate_exact_size(vec2(480.0, 320.0), Sense::hover());
+            ui.painter().rect_filled(rect, 8, Color32::BLACK);
+            if let Some(t) = &s.tex {
+                let size = t.size_vec2();
+                let fit = Rect::from_center_size(rect.center(), size * (rect.width() / size.x).min(rect.height() / size.y));
+                ui.painter().image(t.id(), fit, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
+            if s.tex.is_none() || !s.err.is_empty() {
+                let text = if s.err.is_empty() { "Đang chuẩn bị…" } else { &s.err };
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, medium(14.0), Color32::WHITE);
+            }
+            ui.add_space(10.0);
+            if ui::slider(ui, &mut s.at) {
+                s.want.send(s.at).ok();
+            }
+            ui.label(RichText::new(format!("{} / {}", clock(seek(s.at, s.dur)), clock(s.dur))).font(regular(13.0)).color(pal().muted));
+            ui.add_space(10.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                run = ui::button_w(ui, "Nâng thử khung này", Kind::Primary, 180.0).clicked() && s.tex.is_some();
+                close |= ui::button(ui, "Đóng", Kind::Ghost).clicked();
+            });
+        });
+        if run {
+            match s.still() {
+                Ok(f) => {
+                    s.open = false;
+                    self.prefs.tab = 1;
+                    self.start(ctx, Some(f));
+                }
+                Err(e) => s.err = e.to_string(),
+            }
+        } else if close || r.should_close() {
+            self.scrub = None;
+            colab::release();
+        }
+    }
+
+    fn preview_modal(&mut self, ctx: &Context) {
+        let Some(v) = &mut self.preview else { return };
+        let (mut close, mut run, mut other) = (false, false, false);
+        let frame = Frame::new().fill(pal().surface).stroke(Stroke::new(1.0, pal().outline)).corner_radius(12).inner_margin(Margin::same(20));
+        let r = Modal::new(Id::unique("preview")).backdrop_color(Color32::from_black_alpha(150)).frame(frame).show(ctx, |ui| {
+            ui.set_width(480.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Xem thử").font(semibold(20.0)).color(pal().text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = ui::icon_button(ui, icon::X, 30.0).clicked());
+            });
+            ui.add_space(10.0);
+            let (rect, resp) = ui.allocate_exact_size(vec2(480.0, 360.0), Sense::drag());
+            // điểm ảnh 1:1 để thấy đúng độ nét
+            let full = v.tex[1].size_vec2();
+            let ppp = ui.ctx().pixels_per_point();
+            let size = vec2((rect.width() * ppp / full.x).min(1.0), (rect.height() * ppp / full.y).min(1.0));
+            v.at -= resp.drag_delta() * ppp / full;
+            v.at = v.at.clamp((size / 2.0).to_pos2(), (vec2(1.0, 1.0) - size / 2.0).to_pos2());
+            let uv = Rect::from_center_size(v.at, size);
+            let x = resp.hover_pos().map_or(rect.center().x, |p| p.x);
+            let (mut a, mut b) = (rect, rect);
+            (a.max.x, b.min.x) = (x, x);
+            for (tex, clip) in v.tex.iter().zip([a, b]) {
+                ui.painter().with_clip_rect(clip).image(tex.id(), rect, uv, Color32::WHITE);
+            }
+            ui.painter().vline(x, rect.y_range(), Stroke::new(2.0, pal().accent));
+            for (text, at, align) in [("Gốc", rect.left_top() + vec2(8.0, 8.0), Align2::LEFT_TOP), ("Đã nâng", rect.right_top() + vec2(-8.0, 8.0), Align2::RIGHT_TOP)] {
+                let g = ui.painter().layout_no_wrap(text.into(), medium(13.0), Color32::WHITE);
+                let box_ = align.anchor_size(at, g.size() + vec2(12.0, 6.0));
+                ui.painter().rect_filled(box_, 6, Color32::from_black_alpha(160));
+                ui.painter().galley(box_.min + vec2(6.0, 3.0), g, Color32::WHITE);
+            }
+            ui.add_space(14.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                run = ui::button_w(ui, "Chạy cả video", Kind::Primary, 140.0).clicked();
+                other = ui::button(ui, "Khung khác", Kind::Ghost).clicked();
+                close |= ui::button(ui, "Đóng", Kind::Ghost).clicked();
+            });
+        });
+        if run {
+            (self.preview, self.scrub) = (None, None);
+            self.prefs.tab = 1;
+            self.start(ctx, None);
+        } else if other {
+            self.preview = None;
+            if let Some(s) = &mut self.scrub {
+                s.open = true;
+            }
+        } else if close || r.should_close() {
+            (self.preview, self.scrub) = (None, None);
+            colab::release();
         }
     }
 
@@ -619,7 +851,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, root: &mut Ui, _: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
-        self.poll();
+        self.poll(&ctx);
         self.upd.poll(&self.prefs.update_seen);
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if !dropped.is_empty() {
@@ -645,6 +877,8 @@ impl eframe::App for App {
             self.controls(&mut bottom);
         });
         self.result_modal(&ctx);
+        self.scrub_modal(&ctx);
+        self.preview_modal(&ctx);
         self.login_modal(&ctx);
         self.upd.modal(&ctx, &mut self.prefs.update_seen);
     }

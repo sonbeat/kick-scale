@@ -218,6 +218,8 @@ def setup(job):
 def upscale(job, src, dst, w, h):
     vram, card = gpu()
     name, blocks, swap, batch, chunk = plan(job["model"], vram, ram(), w, h, job["short"])
+    if job.get("preview"):
+        batch = chunk = 1
     tile = 768 if vram >= 14 else 512
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": str(card)}
     while True:
@@ -284,6 +286,13 @@ def finish(video, src, dst):
         sh(*base, "-c:a", "aac", "-b:a", "320k", dst)
 
 
+def pair(before, after, dst):
+    """Ảnh ghép: trái là gốc phóng thường, phải là SeedVR2"""
+    w, h = probe(after)[:2]
+    sh("ffmpeg", "-y", "-v", "error", "-i", before, "-i", after, "-filter_complex",
+       f"[0:v]scale={w}:{h}:flags=lanczos,format=rgb24[a];[1:v]format=rgb24[b];[a][b]hstack", "-frames:v", "1", "-f", "image2", "-c:v", "png", dst)
+
+
 def main(job):
     here = "dst" in job
     if here:
@@ -305,7 +314,10 @@ def main(job):
     normalize(src, norm, probe(src)[2])
     upscale(job, "norm.mp4", "up.mp4", *probe(norm)[:2])
     put(job, s="run", p=0.99)
-    finish(up, src, out)
+    if job.get("preview"):
+        pair(norm, up, out)
+    else:
+        finish(up, src, out)
     if here:
         shutil.copyfile(out, job["dst"])
         shutil.rmtree(d(job), ignore_errors=True)
