@@ -33,7 +33,7 @@ Bấm **Xem thử**, kéo đến đoạn cần xem rồi nâng thử 1 khung đ�
 | [SeedVR2-3B](https://huggingface.co/numz/SeedVR2_comfyUI) | 6,8 GB | card NVIDIA hoặc Mac chip Apple RAM 16 GB | T4 (miễn phí), L4, A100 |
 | [SeedVR2-7B Sharp](https://huggingface.co/numz/SeedVR2_comfyUI) | 16,5 GB | card NVIDIA hoặc Mac chip Apple RAM 32 GB | L4, A100 (Colab Pro) |
 
-**Máy này**: lần đầu app tự tải PyTorch và model. Card NVIDIA thiếu VRAM thì app để bớt model ở RAM; bản 7B mà RAM trống dưới 24 GB thì dùng bản fp8 8,5 GB.
+**Máy này**: trên Windows, bản 3B chạy bằng [ONNX](https://huggingface.co/kickvn/SeedVR2-3B-ONNX) (7,7 GB, chung phần lớn file với model ảnh Cực cao). Bản 7B và máy Mac thì lần đầu app tự tải PyTorch và model. Card NVIDIA thiếu VRAM thì app để bớt model ở RAM; bản 7B mà RAM trống dưới 24 GB thì dùng bản fp8 8,5 GB.
 
 **Google Colab**: bấm **Đăng nhập Google**, dán mã Google đưa rồi **Bắt đầu**; xong app tự trả máy Colab.
 
