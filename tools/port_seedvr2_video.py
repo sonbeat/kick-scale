@@ -196,6 +196,7 @@ def check_dit():
     ref.load_state_dict(load_file(os.path.join(CK, "seedvr2_ema_3b_fp16.safetensors"), device="cuda"), assign=True)
     for name, b in list(ref.named_buffers()):
         if b.is_meta:
+            print("meta buffer", name, tuple(b.shape))
             mod, _, leaf = name.rpartition(".")
             ref.get_submodule(mod)._buffers[leaf] = torch.zeros(b.shape, dtype=b.dtype, device="cuda")
     ref.eval().requires_grad_(False)
