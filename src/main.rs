@@ -6,6 +6,7 @@ mod mcp;
 mod theme;
 mod ui;
 mod update;
+mod video;
 
 use eframe::egui::*;
 use egui_phosphor::regular as icon;
@@ -483,7 +484,7 @@ impl App {
                 ui::label(ui, "Model");
                 let local = self.local();
                 let n = if local || self.prefs.gpu > 0 { colab::MODELS.len() } else { 1 };
-                let names: Vec<String> = colab::MODELS[..n].iter().enumerate().map(|(i, m)| if !local || colab::ready(i) { m.0.to_string() } else { format!("{}  ·  tải {}", m.0, gb(m.3)) }).collect();
+                let names: Vec<String> = colab::MODELS[..n].iter().enumerate().map(|(i, m)| if !local || colab::ready(i) { m.0.to_string() } else { format!("{}  ·  tải {}", m.0, gb(if colab::onnx(local, i) { engine::VIDEO.missing() } else { m.3 })) }).collect();
                 if let Some(i) = ui::select(ui, Id::unique("vmodel"), &names, Some(self.video_model()), "Chọn model") {
                     self.prefs.vmodel = i;
                 }
@@ -601,8 +602,9 @@ impl App {
             files.push((m.name, m.size(), Some(f), false));
         } else {
             let m = colab::MODELS[self.video_model()];
-            files.push((m.0, m.3, (!vae).then_some(f), vae));
-            if vae || !(self.local() && colab::vae_ready()) {
+            let onnx = colab::onnx(self.local(), self.video_model());
+            files.push((m.0, if onnx { engine::VIDEO.size() } else { m.3 }, (!vae).then_some(f), vae));
+            if vae || !(onnx || self.local() && colab::vae_ready()) {
                 files.push(("VAE", colab::VAE.1, vae.then_some(f), false));
             }
         }

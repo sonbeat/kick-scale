@@ -1,4 +1,4 @@
-use crate::engine::{CANCELLED, Msg, Status, models_dir};
+use crate::engine::{CANCELLED, Msg, Status, VIDEO, models_dir};
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -57,7 +57,15 @@ fn weights() -> PathBuf {
     models_dir().join("seedvr2-video")
 }
 
+/// Máy này + 3B + Windows thì chạy ONNX
+pub fn onnx(local: bool, model: usize) -> bool {
+    cfg!(windows) && local && model == 0
+}
+
 pub fn ready(model: usize) -> bool {
+    if onnx(true, model) {
+        return VIDEO.ready();
+    }
     std::fs::read_dir(weights()).into_iter().flatten().flatten().any(|f| {
         let n = f.file_name().to_string_lossy().into_owned();
         n.starts_with(MODELS[model].2) && n.ends_with(".safetensors")
@@ -72,7 +80,7 @@ fn uv() -> PathBuf {
     dir().join(format!("uv-{UV}")).join(if cfg!(windows) { "uv.exe" } else { "uv" })
 }
 
-fn hide(c: &mut Command) -> &mut Command {
+pub fn hide(c: &mut Command) -> &mut Command {
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(c, 0x0800_0000);
     c
@@ -288,7 +296,11 @@ pub fn spawn(job: Job, tx: mpsc::Sender<Msg>, cancel: Arc<AtomicBool>, wake: imp
         let step = |i: usize, t: &str, f: f32| send(Msg::Item(i, Status::Step(t.into(), f)));
         let first = job.items[0].0;
         let mut prep = |t: &str| step(first, t, 0.0);
-        let r = if job.local { venv(&cancel, &mut prep) } else { open(job.gpu, &cancel, &mut prep) };
+        let r = match job.local {
+            true if onnx(true, job.model) => Ok(()),
+            true => venv(&cancel, &mut prep),
+            false => open(job.gpu, &cancel, &mut prep),
+        };
         let fail = r.err().map(|e| format!("{e:#}"));
         let mut ok = fail.is_none();
         for (k, (i, path)) in job.items.iter().enumerate() {
@@ -374,6 +386,14 @@ pub fn frame(ff: &Path, path: &Path, at: f64, width: Option<u32>) -> Result<Vec<
 fn here(path: &Path, job: &Job, cancel: &AtomicBool, step: &mut dyn FnMut(&str, f32)) -> Result<PathBuf> {
     let dst = target(path, job)?;
     let part = PathBuf::from(format!("{}.part", dst.display()));
+    if onnx(true, job.model) {
+        let r = ffmpeg().and_then(|ff| crate::video::run(&ff, path, &part, SIZES[job.size].1, job.preview, cancel, step));
+        let r = r.and_then(|_| Ok(std::fs::rename(&part, &dst)?));
+        if r.is_err() {
+            std::fs::remove_file(&part).ok();
+        }
+        return r.map(|_| dst);
+    }
     let j = json!({ "id": "job", "src": path, "dst": part, "model": MODELS[job.model].1, "short": SIZES[job.size].1, "preview": job.preview as u8 }).to_string();
     let mut c = Command::new(home().join(if cfg!(windows) { "py/Scripts/python.exe" } else { "py/bin/python" }));
     c.arg("-u").arg(home().join("ks_worker.py")).arg(j);
@@ -454,7 +474,7 @@ fn piece(size: u64, k: usize) -> (u64, u64) {
     (at, PART.min(size.saturating_sub(at)))
 }
 
-fn left(secs: f64) -> String {
+pub fn left(secs: f64) -> String {
     match (secs / 60.0).ceil() as u64 {
         0 | 1 => "còn 1 phút".into(),
         m if m < 60 => format!("còn {m} phút"),
