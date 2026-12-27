@@ -239,7 +239,7 @@ def upscale(job, src, dst, w, h):
             if m:
                 if int(m[1]) != pct:
                     pct = int(m[1])
-                    put(job, s="model", p=pct / 100)
+                    put(job, s="model", p=pct / 100, vae="vae" in line)
                 continue
             print(line, end="", flush=True)
             tail = (tail + [line.strip()])[-40:]

@@ -24,6 +24,9 @@ pub const MODELS: &[Model] = &[
     Model { name: "Chất lượng cực cao", tag: "seedvr2", repo: "kickvn/SeedVR2-3B-ONNX", files: &[("vae_enc.onnx", 137_423_992), ("vae_dec.onnx", 216_499_803), ("dit.onnx", 2_590_059), ("dit.onnx.data", 6_665_389_336)] },
 ];
 
+/// Video, chung dit.onnx.data với bản ảnh
+pub const VIDEO: Model = Model { name: "SeedVR2-3B", tag: "seedvr2", repo: "kickvn/SeedVR2-3B-ONNX", files: &[("vae_enc_video.onnx", 400_421_451), ("vae_dec_video.onnx", 602_738_205), ("dit_video.onnx", 2_589_685), ("dit.onnx.data", 6_665_389_336)] };
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Res {
     Scale(u32),
@@ -87,7 +90,7 @@ pub fn models_dir() -> PathBuf {
 }
 
 impl Model {
-    fn local(&self, f: &str) -> PathBuf {
+    pub fn local(&self, f: &str) -> PathBuf {
         models_dir().join(self.tag).join(f.rsplit('/').next().unwrap_or(f))
     }
     pub fn ready(&self) -> bool {
@@ -95,6 +98,10 @@ impl Model {
     }
     pub fn size(&self) -> u64 {
         self.files.iter().map(|f| f.1).sum()
+    }
+    /// Phần còn phải tải
+    pub fn missing(&self) -> u64 {
+        self.files.iter().filter(|(f, n)| !std::fs::metadata(self.local(f)).is_ok_and(|m| m.len() == *n)).map(|f| f.1).sum()
     }
 }
 
@@ -168,7 +175,7 @@ pub fn spawn(job: Job, tx: Sender<Msg>, cancel: Arc<AtomicBool>, wake: impl Fn()
     });
 }
 
-fn download(m: &Model, cancel: &AtomicBool, prog: &mut dyn FnMut(f32)) -> Result<()> {
+pub fn download(m: &Model, cancel: &AtomicBool, prog: &mut dyn FnMut(f32)) -> Result<()> {
     let total = m.size() as f32;
     let mut done = 0u64;
     let mut buf = vec![0u8; 1 << 20];
@@ -222,7 +229,7 @@ fn ok<V, R>(r: std::result::Result<V, ort::Error<R>>) -> Result<V> {
     r.map_err(|e| anyhow::anyhow!(e.to_string()))
 }
 
-fn session(path: &Path) -> Result<Session> {
+pub fn session(path: &Path) -> Result<Session> {
     static ENV: std::sync::OnceLock<ort::environment::Environment> = std::sync::OnceLock::new();
     if ENV.get().is_none() {
         #[cfg(target_os = "macos")]
@@ -242,7 +249,7 @@ fn session(path: &Path) -> Result<Session> {
 }
 
 /// Chạy model, ép kiểu đầu vào theo graph; trả (shape, dữ liệu) của đầu ra đầu
-fn infer(s: &mut Session, feeds: Vec<(&str, Vec<usize>, Vec<f32>)>) -> Result<(Vec<usize>, Vec<f32>)> {
+pub fn infer(s: &mut Session, feeds: Vec<(&str, Vec<usize>, Vec<f32>)>) -> Result<(Vec<usize>, Vec<f32>)> {
     let ty = |n: &str| s.inputs().iter().find(|i| i.name() == n).and_then(|i| i.dtype().tensor_type());
     let mut vals: Vec<(Cow<str>, SessionInputValue)> = vec![];
     for (name, shape, v) in feeds {
@@ -350,7 +357,7 @@ fn spans(len: usize, tile: usize, ov: usize, align: usize) -> Vec<usize> {
 
 /// Chia ô có chồng mép, trộn mép tuyến tính. src CHW, trả CHW (oc, h·sc, w·sc)
 #[allow(clippy::too_many_arguments)]
-fn tiled(src: &[f32], c: usize, h: usize, w: usize, tile: usize, ov: usize, align: usize, sc: f64, oc: usize, cancel: &AtomicBool, prog: &mut dyn FnMut(f32), f: &mut dyn FnMut(Vec<f32>, usize, usize) -> Result<Vec<f32>>) -> Result<Vec<f32>> {
+pub fn tiled(src: &[f32], c: usize, h: usize, w: usize, tile: usize, ov: usize, align: usize, sc: f64, oc: usize, cancel: &AtomicBool, prog: &mut dyn FnMut(f32), f: &mut dyn FnMut(Vec<f32>, usize, usize) -> Result<Vec<f32>>) -> Result<Vec<f32>> {
     let s = |x: usize| (x as f64 * sc).round() as usize;
     let (oh, ow) = (s(h), s(w));
     let mut acc = vec![0f32; oc * oh * ow];
@@ -407,10 +414,10 @@ fn tiled(src: &[f32], c: usize, h: usize, w: usize, tile: usize, ov: usize, alig
     Ok(acc)
 }
 
-const SCALE: f32 = 0.9152;
+pub const SCALE: f32 = 0.9152;
 const TXT_LEN: usize = 58;
 
-struct Rng(u64);
+pub struct Rng(pub u64);
 
 impl Rng {
     fn uniform(&mut self) -> f64 {
@@ -420,7 +427,7 @@ impl Rng {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
     }
-    fn normal(&mut self) -> f32 {
+    pub fn normal(&mut self) -> f32 {
         let u = self.uniform().max(1e-12);
         ((-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * self.uniform()).cos()) as f32
     }
@@ -454,7 +461,7 @@ fn windows(t: usize, h: usize, w: usize, shifted: bool) -> Vec<[usize; 6]> {
 }
 
 /// Đầu vào DiT cho 1 kiểu cửa sổ: idx, mask, inv, cos, sin
-fn window_inputs(t: usize, h: usize, w: usize, shifted: bool, m: usize) -> Vec<(String, Vec<usize>, Vec<f32>)> {
+pub fn window_inputs(t: usize, h: usize, w: usize, shifted: bool, m: usize) -> Vec<(String, Vec<usize>, Vec<f32>)> {
     let wins = windows(t, h, w, shifted);
     let s = wins.iter().map(|[t0, t1, h0, h1, w0, w1]| (t1 - t0) * (h1 - h0) * (w1 - w0)).max().unwrap_or(0);
     let nw = wins.len();
@@ -498,7 +505,7 @@ fn window_inputs(t: usize, h: usize, w: usize, shifted: bool, m: usize) -> Vec<(
 }
 
 /// Tần số thấp của wavelet_reconstruction (color fix SeedVR2): 5 lớp blur giãn 1..16
-fn blur5(v: &[f32], h: usize, w: usize) -> Vec<f32> {
+pub fn blur5(v: &[f32], h: usize, w: usize) -> Vec<f32> {
     let mut a = v.to_vec();
     let mut b = vec![0f32; h * w];
     for l in 0..5 {
@@ -519,13 +526,13 @@ fn blur5(v: &[f32], h: usize, w: usize) -> Vec<f32> {
     a
 }
 
-fn is_oom(e: &anyhow::Error) -> bool {
+pub fn is_oom(e: &anyhow::Error) -> bool {
     let s = format!("{e:#}").to_lowercase();
     s.contains("8007000e") || s.contains("out of memory") || s.contains("not enough memory")
 }
 
 /// Hết VRAM thì chia đôi ô, chạy lại
-fn shrink<V>(mut tile: usize, min: usize, mut f: impl FnMut(usize) -> Result<V>) -> Result<V> {
+pub fn shrink<V>(mut tile: usize, min: usize, mut f: impl FnMut(usize) -> Result<V>) -> Result<V> {
     loop {
         match f(tile) {
             Err(e) if tile > min && is_oom(&e) => tile /= 2,

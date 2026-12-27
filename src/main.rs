@@ -6,6 +6,7 @@ mod mcp;
 mod theme;
 mod ui;
 mod update;
+mod video;
 
 use eframe::egui::*;
 use egui_phosphor::regular as icon;
@@ -76,6 +77,10 @@ struct Preview {
     tex: [TextureHandle; 2],
     /// tâm vùng đang xem, theo UV
     at: Pos2,
+    /// 0 toàn khung, 1 phóng 100%
+    zoom: usize,
+    /// ảnh ghép 2 khung đủ cỡ
+    path: PathBuf,
 }
 
 /// Ảnh ghép của worker → 2 texture
@@ -86,7 +91,7 @@ fn load_pair(ctx: &Context, path: &Path) -> Option<Preview> {
         let part = image::imageops::crop_imm(&img, x, 0, w, h).to_image();
         ctx.load_texture(name, ColorImage::from_rgba_unmultiplied([w as usize, h as usize], part.as_raw()), TextureOptions::LINEAR)
     };
-    Some(Preview { tex: [half(0, "before"), half(w, "after")], at: pos2(0.5, 0.5) })
+    Some(Preview { tex: [half(0, "before"), half(w, "after")], at: pos2(0.5, 0.5), zoom: 0, path: path.into() })
 }
 
 enum Shot {
@@ -196,6 +201,12 @@ fn open(p: &Path) {
     let _ = std::process::Command::new("open").arg(p).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
     let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+}
+
+/// Mở bằng app mặc định
+fn view(p: &Path) {
+    let app = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let _ = std::process::Command::new(app).arg(p).spawn();
 }
 
 fn reveal(p: &Path) {
@@ -473,7 +484,7 @@ impl App {
                 ui::label(ui, "Model");
                 let local = self.local();
                 let n = if local || self.prefs.gpu > 0 { colab::MODELS.len() } else { 1 };
-                let names: Vec<String> = colab::MODELS[..n].iter().enumerate().map(|(i, m)| if !local || colab::ready(i) { m.0.to_string() } else { format!("{}  ·  tải {}", m.0, gb(m.3)) }).collect();
+                let names: Vec<String> = colab::MODELS[..n].iter().enumerate().map(|(i, m)| if !local || colab::ready(i) { m.0.to_string() } else { format!("{}  ·  tải {}", m.0, gb(if colab::onnx(local, i) { engine::VIDEO.missing() } else { m.3 })) }).collect();
                 if let Some(i) = ui::select(ui, Id::unique("vmodel"), &names, Some(self.video_model()), "Chọn model") {
                     self.prefs.vmodel = i;
                 }
@@ -570,6 +581,65 @@ impl App {
                     if ui::button(ui, "Xoá danh sách", Kind::Ghost).clicked() {
                         self.q[tab].items.clear();
                     }
+                }
+            });
+        });
+    }
+
+    fn download_modal(&mut self, ctx: &Context) {
+        let loading = self.q.iter().enumerate().filter(|(_, q)| q.rx.is_some()).find_map(|(t, q)| {
+            q.items.iter().find_map(|i| match &i.status {
+                Status::Download(f) => Some((t, *f, false)),
+                Status::Step(s, f) if s.starts_with("Tải ") => Some((t, *f, s == "Tải VAE")),
+                _ => None,
+            })
+        });
+        let Some((t, f, vae)) = loading else { return };
+        // (tên, dung lượng, % nếu đang tải, đã xong)
+        let mut files = vec![];
+        if t == 0 {
+            let m = &MODELS[self.prefs.model];
+            files.push((m.name, m.size(), Some(f), false));
+        } else {
+            let m = colab::MODELS[self.video_model()];
+            let onnx = colab::onnx(self.local(), self.video_model());
+            files.push((m.0, if onnx { engine::VIDEO.size() } else { m.3 }, (!vae).then_some(f), vae));
+            if vae || !(onnx || self.local() && colab::vae_ready()) {
+                files.push(("VAE", colab::VAE.1, vae.then_some(f), false));
+            }
+        }
+        let place = if t == 1 && !self.local() { "Tải trên máy Colab" } else { "Chỉ tải lần đầu" };
+        let frame = Frame::new().fill(pal().surface).stroke(Stroke::new(1.0, pal().outline)).corner_radius(12).inner_margin(Margin::same(24));
+        Modal::new(Id::unique("download")).backdrop_color(Color32::from_black_alpha(150)).frame(frame).show(ctx, |ui| {
+            ui.set_width(380.0);
+            let title = if files.len() > 1 { format!("Đang tải {} file", files.len()) } else { "Đang tải model".into() };
+            ui.label(RichText::new(title).font(semibold(20.0)).color(pal().text));
+            ui.add_space(6.0);
+            ui.label(RichText::new(place).font(regular(14.0)).color(pal().muted));
+            for &(name, size, at, done) in &files {
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{name} · {}", gb(size))).font(medium(14.0)).color(pal().text));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (text, color) = match at {
+                            Some(f) if f < 1.0 => (format!("{:.0}%", (f * 100.0).floor()), pal().text),
+                            Some(_) => ("Đang kiểm tra file…".into(), pal().text),
+                            None if done => (format!("{}  Xong", icon::CHECK_CIRCLE), pal().ok),
+                            None => ("Chờ".into(), pal().muted),
+                        };
+                        ui.label(RichText::new(text).font(medium(14.0)).color(color));
+                    });
+                });
+                ui.add_space(4.0);
+                let (r, _) = ui.allocate_exact_size(vec2(380.0, 8.0), Sense::hover());
+                let part = if done { 1.0 } else { at.unwrap_or(0.0).clamp(0.0, 1.0) };
+                ui.painter().rect_filled(r, 4, pal().field);
+                ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * part, r.height())), 4, if done { pal().ok } else { pal().accent });
+            }
+            ui.add_space(16.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui::button(ui, "Huỷ", Kind::Ghost).clicked() {
+                    self.q[t].cancel.store(true, Relaxed);
                 }
             });
         });
@@ -679,16 +749,21 @@ impl App {
         let (mut close, mut run, mut other) = (false, false, false);
         let frame = Frame::new().fill(pal().surface).stroke(Stroke::new(1.0, pal().outline)).corner_radius(12).inner_margin(Margin::same(20));
         let r = Modal::new(Id::unique("preview")).backdrop_color(Color32::from_black_alpha(150)).frame(frame).show(ctx, |ui| {
-            ui.set_width(480.0);
+            let screen = ui.ctx().content_rect().size();
+            let (w, h) = ((screen.x - 80.0).min(1200.0), screen.y - 200.0);
+            ui.set_width(w);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Xem thử").font(semibold(20.0)).color(pal().text));
+                ui.add_space(12.0);
+                ui.allocate_ui(vec2(200.0, 40.0), |ui| ui::pills(ui, &["Toàn khung", "100%"], &mut v.zoom));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = ui::icon_button(ui, icon::X, 30.0).clicked());
             });
             ui.add_space(10.0);
-            let (rect, resp) = ui.allocate_exact_size(vec2(480.0, 360.0), Sense::drag());
-            // điểm ảnh 1:1 để thấy đúng độ nét
             let full = v.tex[1].size_vec2();
-            let ppp = ui.ctx().pixels_per_point();
+            let box_size = if v.zoom == 0 { full * (w / full.x).min(h / full.y) } else { vec2(w, h) };
+            let (rect, resp) = ui.vertical_centered(|ui| ui.allocate_exact_size(box_size, Sense::drag())).inner;
+            // 100% = điểm ảnh 1:1
+            let ppp = if v.zoom == 0 { full.x / rect.width() } else { ui.ctx().pixels_per_point() };
             let size = vec2((rect.width() * ppp / full.x).min(1.0), (rect.height() * ppp / full.y).min(1.0));
             v.at -= resp.drag_delta() * ppp / full;
             v.at = v.at.clamp((size / 2.0).to_pos2(), (vec2(1.0, 1.0) - size / 2.0).to_pos2());
@@ -710,6 +785,9 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 run = ui::button_w(ui, "Chạy cả video", Kind::Primary, 140.0).clicked();
                 other = ui::button(ui, "Khung khác", Kind::Ghost).clicked();
+                if ui::button(ui, "Mở ảnh", Kind::Ghost).clicked() {
+                    view(&v.path);
+                }
                 close |= ui::button(ui, "Đóng", Kind::Ghost).clicked();
             });
         });
@@ -879,6 +957,7 @@ impl eframe::App for App {
         self.result_modal(&ctx);
         self.scrub_modal(&ctx);
         self.preview_modal(&ctx);
+        self.download_modal(&ctx);
         self.login_modal(&ctx);
         self.upd.modal(&ctx, &mut self.prefs.update_seen);
     }
