@@ -19,8 +19,8 @@ def get():
     subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "onnx", "onnxruntime-gpu", "einops", "omegaconf", "diffusers", "rotary_embedding_torch"])
     for f in ("dit.onnx", "dit.onnx.data"):
         hf_hub_download("kickvn/SeedVR2-3B-ONNX", f, local_dir=IMG)
-    for f in ("ema_vae_fp16.safetensors", "seedvr2_ema_3b_fp16.safetensors"):
-        hf_hub_download("numz/SeedVR2_comfyUI", f, local_dir=CK)
+    for f in ("seedvr2_ema_3b.pth", "ema_vae.pth", "pos_emb.pt"):
+        hf_hub_download("ByteDance-Seed/SeedVR2-3B", f, local_dir=CK)  # gốc, numz lệch 1%
     if not os.path.isdir(NUMZ):
         os.makedirs(ROOT, exist_ok=True)
         z = os.path.join(ROOT, "numz.tar.gz")
@@ -77,11 +77,11 @@ def numz():
 
 
 def build_vae():
-    from safetensors.torch import load_file
+    import torch
     cfg, create_object, OmegaConf = numz()
     model = OmegaConf.merge(cfg.vae.model, OmegaConf.load(os.path.join(NUMZ, "src/models/video_vae_v3/s8_c16_t4_inflation_sd3.yaml")))
     vae = create_object(model)
-    vae.load_state_dict(load_file(os.path.join(CK, "ema_vae_fp16.safetensors")))
+    vae.load_state_dict(torch.load(os.path.join(CK, "ema_vae.pth"), map_location="cpu", weights_only=True))
     vae.set_memory_limit(float("inf"), float("inf"))
     return vae.float().eval().requires_grad_(False)
 
@@ -179,9 +179,8 @@ def win_inputs(t, h, w):
 
 def check_dit():
     import torch, gc, shutil
-    from safetensors.torch import load_file
     cfg, create_object, _ = numz()
-    txt = torch.load(os.path.join(NUMZ, "pos_emb.pt"), map_location="cpu", weights_only=True).float()
+    txt = torch.load(os.path.join(CK, "pos_emb.pt"), map_location="cpu", weights_only=True).float()
     rng = np.random.default_rng(0)
     cases = [(1, 32, 48), (3, 48, 32), (5, 32, 48)]
     enc = session(os.path.join(OUT, "vae_enc_video.onnx"))
@@ -193,7 +192,8 @@ def check_dit():
     gc.collect()
     with torch.device("meta"):
         ref = create_object(cfg.dit.model)
-    ref.load_state_dict(load_file(os.path.join(CK, "seedvr2_ema_3b_fp16.safetensors"), device="cuda"), assign=True)
+    sd = torch.load(os.path.join(CK, "seedvr2_ema_3b.pth"), map_location="cpu", mmap=True, weights_only=True)
+    ref.load_state_dict({k: v.to("cuda", torch.float16) for k, v in sd.items()}, assign=True)
     for name, b in list(ref.named_buffers()):
         if b.is_meta:
             mod, _, leaf = name.rpartition(".")
