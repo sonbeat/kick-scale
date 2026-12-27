@@ -78,14 +78,10 @@ def numz():
 def build_vae():
     from safetensors.torch import load_file
     cfg, create_object, OmegaConf = numz()
-    from src.models.video_vae_v3.modules.global_config import set_norm_limit
     model = OmegaConf.merge(cfg.vae.model, OmegaConf.load(os.path.join(NUMZ, "src/models/video_vae_v3/s8_c16_t4_inflation_sd3.yaml")))
     vae = create_object(model)
     vae.load_state_dict(load_file(os.path.join(CK, "ema_vae_fp16.safetensors")))
-    set_norm_limit(float("inf"))
-    for x in vae.modules():
-        if hasattr(x, "set_memory_limit"):
-            x.set_memory_limit(float("inf"))
+    vae.set_memory_limit(float("inf"), float("inf"))
     return vae.float().eval().requires_grad_(False)
 
 
