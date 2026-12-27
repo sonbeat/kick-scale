@@ -8,7 +8,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - run: python colab/test_ks_worker.py
       - run: cargo build --release
+      - run: cargo test --release
       - run: choco install innosetup -y --no-progress
       - shell: pwsh
         run: |

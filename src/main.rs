@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod colab;
 mod engine;
 mod mcp;
 mod theme;
@@ -26,31 +27,59 @@ struct Prefs {
     custom: u32,
     format: usize,
     update_seen: String,
+    tab: usize,
+    gpu: usize,
+    vres: usize,
+    vmodel: usize,
+    /// 0 máy này, 1 Colab
+    place: usize,
+    /// đã đăng nhập Google Colab
+    colab: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { out_dir: String::new(), to_source: true, model: 0, res: 4, custom: 3000, format: 0, update_seen: String::new() }
+        Prefs { out_dir: String::new(), to_source: true, model: 0, res: 4, custom: 3000, format: 0, update_seen: String::new(), tab: 0, gpu: 0, vres: 0, vmodel: 0, place: 0, colab: false }
     }
 }
 
 struct Item {
     path: PathBuf,
     size: Option<(u32, u32)>,
+    bytes: u64,
     status: Status,
+}
+
+const TABS: [&str; 2] = ["Ảnh", "Video"];
+const NOUN: [&str; 2] = ["ảnh", "video"];
+
+#[derive(Default)]
+struct Queue {
+    items: Vec<Item>,
+    rx: Option<mpsc::Receiver<Msg>>,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct Login {
+    rx: Option<mpsc::Receiver<colab::LoginMsg>>,
+    stdin: Option<std::process::ChildStdin>,
+    url: String,
+    code: String,
+    err: Option<String>,
 }
 
 struct App {
     prefs: Prefs,
     out_dir: String,
     to_source: bool,
-    items: Vec<Item>,
-    rx: Option<mpsc::Receiver<Msg>>,
-    cancel: Arc<AtomicBool>,
+    /// hàng đợi ảnh, video
+    q: [Queue; 2],
+    login: Option<Login>,
     settings: bool,
     upd: update::Updater,
-    /// file đã xong, lỗi của lượt vừa chạy
-    result: Option<(Vec<PathBuf>, Vec<String>)>,
+    /// tab, file đã xong, lỗi của lượt vừa chạy
+    result: Vec<(usize, Vec<PathBuf>, Vec<String>)>,
 }
 
 fn gb(b: u64) -> String {
@@ -83,7 +112,12 @@ impl App {
         prefs.model = prefs.model.min(MODELS.len() - 1);
         prefs.res = prefs.res.min(PRESETS.len());
         prefs.custom = prefs.custom.clamp(MIN_EDGE, MAX_EDGE);
-        let mut app = App { out_dir: prefs.out_dir.clone(), to_source: prefs.to_source, prefs, items: vec![], rx: None, cancel: Arc::default(), settings: std::env::var_os("KICKSCALE_SETTINGS").is_some(), upd: update::Updater::new(), result: None };
+        prefs.tab = prefs.tab.min(1);
+        prefs.gpu = prefs.gpu.min(colab::GPUS.len() - 1);
+        prefs.vres = prefs.vres.min(colab::SIZES.len() - 1);
+        prefs.vmodel = prefs.vmodel.min(colab::MODELS.len() - 1);
+        prefs.place = prefs.place.min(1);
+        let mut app = App { out_dir: prefs.out_dir.clone(), to_source: prefs.to_source, prefs, q: Default::default(), login: None, settings: std::env::var_os("KICKSCALE_SETTINGS").is_some(), upd: update::Updater::new(), result: vec![] };
         app.upd.check(&cc.egui_ctx, true);
         app.add(std::env::args().skip(1).map(PathBuf::from));
         app
@@ -93,16 +127,39 @@ impl App {
         PRESETS.get(self.prefs.res).map_or(Res::Edge(self.prefs.custom), |p| p.1)
     }
 
-    fn running(&self) -> bool {
-        self.rx.is_some()
+    fn local(&self) -> bool {
+        self.prefs.place == 0
     }
 
+    /// T4 không đủ sức cho 7B
+    fn video_model(&self) -> usize {
+        if self.local() || self.prefs.gpu > 0 { self.prefs.vmodel } else { 0 }
+    }
+
+    fn running(&self) -> bool {
+        self.q[self.prefs.tab].rx.is_some()
+    }
+
+    /// Ảnh vào tab Ảnh, video vào tab Video; tab đang mở không nhận gì thì chuyển sang tab kia
     fn add(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
-        for p in engine::collect(paths) {
-            if !self.items.iter().any(|i| i.path == p) {
-                self.items.push(Item { size: image::image_dimensions(&p).ok(), path: p, status: Status::Wait });
+        let paths: Vec<PathBuf> = paths.into_iter().collect();
+        let found = [engine::collect(paths.clone(), &engine::EXTS), engine::collect(paths, &colab::EXTS)];
+        let t = self.prefs.tab;
+        if found[t].is_empty() && !found[1 - t].is_empty() {
+            self.prefs.tab = 1 - t;
+        }
+        for (q, files) in self.q.iter_mut().zip(found) {
+            for p in files {
+                if !q.items.iter().any(|i| i.path == p) {
+                    q.items.push(Item { size: image::image_dimensions(&p).ok(), bytes: std::fs::metadata(&p).map_or(0, |m| m.len()), path: p, status: Status::Wait });
+                }
             }
         }
+    }
+
+    fn sign_in(&mut self, ctx: &Context) {
+        let c = ctx.clone();
+        self.login = Some(Login { rx: Some(colab::login(move || c.request_repaint())), ..Default::default() });
     }
 
     fn start(&mut self, ctx: &Context) {
@@ -112,38 +169,53 @@ impl App {
                 return;
             }
         }
-        let all_done = self.items.iter().all(|i| matches!(i.status, Status::Done(_)));
-        let items: Vec<(usize, PathBuf)> = self.items.iter().enumerate().filter(|(_, i)| all_done || !matches!(i.status, Status::Done(_))).map(|(k, i)| (k, i.path.clone())).collect();
+        let tab = self.prefs.tab;
+        let res = self.res();
+        let (local, model) = (self.local(), self.video_model());
+        let q = &mut self.q[tab];
+        let all_done = q.items.iter().all(|i| matches!(i.status, Status::Done(_)));
+        let items: Vec<(usize, PathBuf)> = q.items.iter().enumerate().filter(|(_, i)| all_done || !matches!(i.status, Status::Done(_))).map(|(k, i)| (k, i.path.clone())).collect();
         if items.is_empty() {
             return;
         }
         for (k, _) in &items {
-            self.items[*k].status = Status::Wait;
+            q.items[*k].status = Status::Wait;
         }
         let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
-        self.cancel = Arc::default();
-        let job = engine::Job { items, model: self.prefs.model, res: self.res(), format: self.prefs.format, out: (!self.to_source).then(|| PathBuf::from(&self.out_dir)) };
+        q.rx = Some(rx);
+        q.cancel = Arc::default();
+        let out = (!self.to_source).then(|| PathBuf::from(&self.out_dir));
         let ctx = ctx.clone();
-        engine::spawn(job, tx, self.cancel.clone(), move || ctx.request_repaint());
+        let wake = move || ctx.request_repaint();
+        if tab == 0 {
+            engine::spawn(engine::Job { items, model: self.prefs.model, res, format: self.prefs.format, out }, tx, q.cancel.clone(), wake);
+        } else {
+            colab::spawn(colab::Job { items, local, model, gpu: self.prefs.gpu, size: self.prefs.vres, out }, tx, q.cancel.clone(), wake);
+        }
     }
 
     fn poll(&mut self) {
-        let Some(rx) = &self.rx else { return };
-        let mut finished = false;
-        while let Ok(m) = rx.try_recv() {
-            match m {
-                Msg::Item(i, s) => self.items[i].status = s,
-                Msg::Finished => finished = true,
+        for (t, q) in self.q.iter_mut().enumerate() {
+            let Some(rx) = &q.rx else { continue };
+            let mut finished = false;
+            while let Ok(m) = rx.try_recv() {
+                match m {
+                    Msg::Item(i, s) => q.items[i].status = s,
+                    Msg::Finished => finished = true,
+                }
             }
-        }
-        if finished {
-            self.rx = None;
-            let done: Vec<PathBuf> = self.items.iter().filter_map(|i| if let Status::Done(d) = &i.status { Some(d.clone()) } else { None }).collect();
-            let errs: Vec<String> = self.items.iter().filter_map(|i| if let Status::Err(e) = &i.status { Some(e.clone()) } else { None }).filter(|e| e != engine::CANCELLED).collect();
+            if !finished {
+                continue;
+            }
+            q.rx = None;
+            let done: Vec<PathBuf> = q.items.iter().filter_map(|i| if let Status::Done(d) = &i.status { Some(d.clone()) } else { None }).collect();
+            let errs: Vec<String> = q.items.iter().filter_map(|i| if let Status::Err(e) = &i.status { Some(e.clone()) } else { None }).filter(|e| e != engine::CANCELLED).collect();
+            if errs.iter().any(|e| e == colab::NEED_LOGIN) {
+                self.prefs.colab = false;
+            }
             if !done.is_empty() || !errs.is_empty() {
-                self.items.retain(|i| !matches!(i.status, Status::Done(_)));
-                self.result = Some((done, errs));
+                q.items.retain(|i| !matches!(i.status, Status::Done(_)));
+                self.result.push((t, done, errs));
             }
         }
     }
@@ -157,6 +229,10 @@ impl App {
     fn header(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.label(RichText::new(if self.settings { "Cài đặt" } else { "KICK Scale" }).font(semibold(20.0)));
+            if !self.settings {
+                ui.add_space(12.0);
+                ui.allocate_ui(vec2(180.0, 40.0), |ui| ui::pills(ui, &TABS, &mut self.prefs.tab));
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui::icon_button(ui, if self.settings { icon::X } else { icon::GEAR_SIX }, 34.0).clicked() {
                     self.settings = !self.settings;
@@ -172,19 +248,22 @@ impl App {
         let p = ui.painter();
         p.rect(r, 12, if hot { pal().accent_bg } else { pal().surface }, Stroke::new(1.0, if hot { pal().accent } else { pal().outline }), StrokeKind::Inside);
         let big = h > 100.0;
+        let video = self.prefs.tab == 1;
+        let noun = NOUN[self.prefs.tab];
         let c = r.center();
         if big {
-            p.text(c - vec2(0.0, 22.0), Align2::CENTER_CENTER, icon::IMAGES, regular(36.0), if hot { pal().accent_soft } else { pal().text_soft });
-            p.text(c + vec2(0.0, 20.0), Align2::CENTER_CENTER, "Thả ảnh hoặc thư mục vào đây", medium(15.0), pal().text);
+            p.text(c - vec2(0.0, 22.0), Align2::CENTER_CENTER, if video { icon::FILM_STRIP } else { icon::IMAGES }, regular(36.0), if hot { pal().accent_soft } else { pal().text_soft });
+            p.text(c + vec2(0.0, 20.0), Align2::CENTER_CENTER, format!("Thả {noun} hoặc thư mục vào đây"), medium(15.0), pal().text);
             p.text(c + vec2(0.0, 42.0), Align2::CENTER_CENTER, "hoặc bấm để chọn", regular(13.0), pal().muted);
         } else {
-            p.text(c, Align2::CENTER_CENTER, format!("{}  Thêm ảnh", icon::PLUS), medium(14.0), if hot { pal().accent_soft } else { pal().text_soft });
+            p.text(c, Align2::CENTER_CENTER, format!("{}  Thêm {noun}", icon::PLUS), medium(14.0), if hot { pal().accent_soft } else { pal().text_soft });
         }
         if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
+        let exts: &[&str] = if video { &colab::EXTS } else { &engine::EXTS };
         if resp.clicked()
-            && let Some(f) = rfd::FileDialog::new().add_filter("Ảnh", &engine::EXTS).pick_files()
+            && let Some(f) = rfd::FileDialog::new().add_filter(TABS[self.prefs.tab], exts).pick_files()
         {
             self.add(f);
         }
@@ -194,13 +273,16 @@ impl App {
         let running = self.running();
         let mut remove = None;
         let res = self.res();
+        let video = self.prefs.tab == 1;
+        let vres = colab::SIZES[self.prefs.vres].0;
+        let items = &self.q[self.prefs.tab].items;
         ScrollArea::vertical().max_height(ui.available_height() - 60.0).auto_shrink([false, true]).show(ui, |ui| {
-            for (k, it) in self.items.iter().enumerate() {
+            for (k, it) in items.iter().enumerate() {
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
                 let p = ui.painter();
                 let done = if let Status::Done(d) = &it.status { Some(d.clone()) } else { None };
                 p.rect_filled(r, 8, if resp.hovered() { pal().hover } else { pal().surface });
-                if let Status::Download(f) | Status::Work(f) = it.status {
+                if let Status::Download(f) | Status::Work(f) | Status::Step(_, f) = it.status {
                     p.rect_filled(Rect::from_min_size(r.min, vec2(r.width() * f.clamp(0.0, 1.0), r.height())), 8, pal().accent_bg);
                 }
                 let name = it.path.file_name().unwrap_or_default().to_string_lossy();
@@ -210,11 +292,14 @@ impl App {
                     let (tw, th) = engine::target(w, h, res);
                     format!("{w}×{h} → {tw}×{th}")
                 });
+                let dims = if video { Some(format!("{} → {vres}", gb(it.bytes))) } else { dims };
                 p.text(pos2(r.left() + 14.0, r.top() + 36.0), Align2::LEFT_CENTER, dims.unwrap_or_default(), regular(13.0), pal().muted);
                 let (txt, col) = match &it.status {
                     Status::Wait => ("Chờ".to_string(), pal().muted),
                     Status::Download(f) => (format!("Tải model {:.0}%", f * 100.0), pal().accent_soft),
                     Status::Work(f) => (format!("{:.0}%", f * 100.0), pal().accent_soft),
+                    Status::Step(s, f) if *f > 0.0 => (format!("{s} · {:.0}%", f * 100.0), pal().accent_soft),
+                    Status::Step(s, _) => (format!("{s}…"), pal().accent_soft),
                     Status::Done(_) => (format!("{}  Xong", icon::CHECK_CIRCLE), pal().ok),
                     Status::Err(_) => (format!("{}  Lỗi", icon::WARNING_CIRCLE), pal().danger),
                 };
@@ -247,13 +332,50 @@ impl App {
             }
         });
         if let Some(k) = remove {
-            self.items.remove(k);
+            self.q[self.prefs.tab].items.remove(k);
         }
         ui.add_space(4.0);
         self.drop_zone(ui, 44.0);
     }
 
-    fn controls(&mut self, ui: &mut Ui) {
+    fn video_options(&mut self, ui: &mut Ui) {
+        let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+        let half = |ui: &mut Ui, f: &mut dyn FnMut(&mut Ui)| {
+            ui.allocate_ui(vec2(w, 80.0), |ui| ui.vertical(|ui| f(ui)));
+        };
+        ui.horizontal(|ui| {
+            half(ui, &mut |ui| {
+                ui::label(ui, "Chạy trên");
+                ui::pills(ui, &["Máy này", "Google Colab"], &mut self.prefs.place);
+            });
+            half(ui, &mut |ui| {
+                ui::label(ui, "Model");
+                let local = self.local();
+                let n = if local || self.prefs.gpu > 0 { colab::MODELS.len() } else { 1 };
+                let names: Vec<String> = colab::MODELS[..n].iter().enumerate().map(|(i, m)| if !local || colab::ready(i) { m.0.to_string() } else { format!("{}  ·  tải {}", m.0, gb(m.3)) }).collect();
+                if let Some(i) = ui::select(ui, Id::unique("vmodel"), &names, Some(self.video_model()), "Chọn model") {
+                    self.prefs.vmodel = i;
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            if !self.local() {
+                half(ui, &mut |ui| {
+                    ui::label(ui, "Máy Colab");
+                    let names: Vec<String> = colab::GPUS.iter().map(|g| g.0.to_string()).collect();
+                    if let Some(i) = ui::select(ui, Id::unique("gpu"), &names, Some(self.prefs.gpu), "Chọn máy") {
+                        self.prefs.gpu = i;
+                    }
+                });
+            }
+            half(ui, &mut |ui| {
+                ui::label(ui, "Độ phân giải");
+                ui::pills(ui, &colab::SIZES.map(|s| s.0), &mut self.prefs.vres);
+            });
+        });
+    }
+
+    fn image_options(&mut self, ui: &mut Ui) {
         ui::label(ui, "Chất lượng");
         let names: Vec<String> = MODELS.iter().map(|m| if m.ready() { m.name.to_string() } else { format!("{}  ·  chưa tải, {}", m.name, gb(m.size())) }).collect();
         if let Some(i) = ui::select(ui, Id::unique("model"), &names, Some(self.prefs.model), "Chọn chất lượng") {
@@ -286,6 +408,11 @@ impl App {
                 })
             });
         });
+    }
+
+    fn controls(&mut self, ui: &mut Ui) {
+        let tab = self.prefs.tab;
+        if tab == 0 { self.image_options(ui) } else { self.video_options(ui) }
         ui::label(ui, "Thư mục xuất");
         if ui::path_row(ui, &self.out_dir, "Chưa chọn thư mục", !self.to_source) {
             self.pick_out();
@@ -295,21 +422,27 @@ impl App {
         ui.add_space(14.0);
         ui.horizontal(|ui| {
             let running = self.running();
-            let done = self.items.iter().filter(|i| matches!(i.status, Status::Done(_))).count();
-            if !self.items.is_empty() {
-                ui.label(RichText::new(format!("{done}/{} ảnh", self.items.len())).font(regular(13.5)).color(pal().text_soft));
+            let items = &self.q[tab].items;
+            let empty = items.is_empty();
+            let done = items.iter().filter(|i| matches!(i.status, Status::Done(_))).count();
+            if !empty {
+                ui.label(RichText::new(format!("{done}/{} {}", items.len(), NOUN[tab])).font(regular(13.5)).color(pal().text_soft));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if running {
                     if ui::button_w(ui, "Dừng", Kind::Danger, 140.0).clicked() {
-                        self.cancel.store(true, Relaxed);
+                        self.q[tab].cancel.store(true, Relaxed);
                     }
-                } else if !self.items.is_empty() {
+                } else if tab == 1 && !self.local() && !self.prefs.colab {
+                    if ui::button_w(ui, "Đăng nhập Google", Kind::Primary, 140.0).clicked() {
+                        self.sign_in(ui.ctx());
+                    }
+                } else if !empty {
                     if ui::button_w(ui, "Bắt đầu", Kind::Primary, 140.0).clicked() {
                         self.start(ui.ctx());
                     }
                     if ui::button(ui, "Xoá danh sách", Kind::Ghost).clicked() {
-                        self.items.clear();
+                        self.q[tab].items.clear();
                     }
                 }
             });
@@ -317,7 +450,8 @@ impl App {
     }
 
     fn result_modal(&mut self, ctx: &Context) {
-        let Some((done, errs)) = &self.result else { return };
+        let Some((t, done, errs)) = self.result.last() else { return };
+        let noun = NOUN[*t];
         let mut close = false;
         let frame = Frame::new().fill(pal().surface).stroke(Stroke::new(1.0, pal().outline)).corner_radius(12).inner_margin(Margin::same(24));
         let r = Modal::new(Id::unique("result")).backdrop_color(Color32::from_black_alpha(150)).frame(frame).show(ctx, |ui| {
@@ -325,7 +459,7 @@ impl App {
             let title = match done.len() {
                 0 => "Không phóng to được".to_string(),
                 1 => "Xong".to_string(),
-                n => format!("Xong {n} ảnh"),
+                n => format!("Xong {n} {noun}"),
             };
             ui.horizontal(|ui| {
                 ui.label(RichText::new(title).font(semibold(20.0)).color(pal().text));
@@ -340,7 +474,7 @@ impl App {
             }
             if let Some(e) = errs.first() {
                 ui.add_space(6.0);
-                ui.add(Label::new(RichText::new(format!("{} ảnh lỗi: {e}", errs.len())).font(regular(13.5)).color(pal().danger)).wrap());
+                ui.add(Label::new(RichText::new(format!("{} {noun} lỗi: {e}", errs.len())).font(regular(13.5)).color(pal().danger)).wrap());
             }
             if let Some(f) = done.first() {
                 ui.add_space(20.0);
@@ -358,7 +492,65 @@ impl App {
             }
         });
         if close || r.should_close() {
-            self.result = None;
+            self.result.pop();
+        }
+    }
+
+    fn login_modal(&mut self, ctx: &Context) {
+        let Some(l) = &mut self.login else { return };
+        while let Some(m) = l.rx.as_ref().and_then(|r| r.try_recv().ok()) {
+            match m {
+                colab::LoginMsg::Url(u, i) => {
+                    ctx.open_url(OpenUrl::new_tab(&u));
+                    (l.url, l.stdin) = (u, Some(i));
+                }
+                colab::LoginMsg::Done => {
+                    self.prefs.colab = true;
+                    self.login = None;
+                    return;
+                }
+                colab::LoginMsg::Fail(e) => (l.err, l.rx) = (Some(e), None),
+            }
+        }
+        let (mut close, mut retry, mut send) = (false, false, false);
+        let frame = Frame::new().fill(pal().surface).stroke(Stroke::new(1.0, pal().outline)).corner_radius(12).inner_margin(Margin::same(24));
+        let r = Modal::new(Id::unique("login")).backdrop_color(Color32::from_black_alpha(150)).frame(frame).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Đăng nhập Google").font(semibold(20.0)).color(pal().text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = ui::icon_button(ui, icon::X, 30.0).clicked());
+            });
+            ui.add_space(12.0);
+            if let Some(e) = &l.err {
+                ui.add(Label::new(RichText::new(e).font(regular(13.5)).color(pal().danger)).wrap());
+                ui.add_space(20.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| retry = ui::button_w(ui, "Thử lại", Kind::Primary, 120.0).clicked());
+                return;
+            }
+            if l.stdin.is_none() {
+                let t = if l.url.is_empty() { "Đang chuẩn bị…" } else { "Đang nối Colab…" };
+                ui.label(RichText::new(t).font(regular(14.0)).color(pal().muted));
+                return;
+            }
+            send = ui::text(ui, &mut l.code, "Dán mã Google đưa vào đây");
+            ui.add_space(20.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                send |= ui::button_w(ui, "Xác nhận", Kind::Primary, 120.0).clicked();
+                if ui::button(ui, "Mở lại trang Google", Kind::Ghost).clicked() {
+                    ctx.open_url(OpenUrl::new_tab(&l.url));
+                }
+            });
+        });
+        if send && !l.code.trim().is_empty()
+            && let Some(mut i) = l.stdin.take()
+        {
+            use std::io::Write;
+            writeln!(i, "{}", l.code.trim()).ok();
+        }
+        if retry {
+            self.sign_in(ctx);
+        } else if close || r.should_close() {
+            self.login = None;
         }
     }
 
@@ -391,6 +583,21 @@ impl App {
             std::fs::create_dir_all(&d).ok();
             reveal(&d);
         }
+        ui::label(ui, "Google Colab");
+        ui.horizontal(|ui| {
+            let (t, c) = if self.prefs.colab { ("Đã đăng nhập", pal().ok) } else { ("Chưa đăng nhập", pal().muted) };
+            ui.label(RichText::new(t).font(regular(13.5)).color(c));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !self.prefs.colab {
+                    if ui::button(ui, "Đăng nhập Google", Kind::Ghost).clicked() {
+                        self.sign_in(ui.ctx());
+                    }
+                } else if self.q[1].rx.is_none() && ui::button(ui, "Đăng xuất", Kind::Ghost).clicked() {
+                    colab::logout();
+                    self.prefs.colab = false;
+                }
+            });
+        });
         ui::label(ui, "MCP cho Claude, Cursor…");
         let exe = std::env::current_exe().unwrap_or_default().display().to_string();
         let cfg = serde_json::to_string_pretty(&serde_json::json!({ "mcpServers": { "kickscale": { "command": exe, "args": ["--mcp"] } } })).unwrap_or_default();
@@ -423,12 +630,12 @@ impl eframe::App for App {
             ui.set_min_size(ui.available_size());
             self.header(ui);
             if self.settings {
-                self.settings_page(ui);
+                ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.settings_page(ui));
                 return;
             }
             let controls_h = 330.0;
             let mut top = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), ui.available_height() - controls_h))));
-            if self.items.is_empty() {
+            if self.q[self.prefs.tab].items.is_empty() {
                 let h = top.available_height();
                 self.drop_zone(&mut top, h);
             } else {
@@ -438,11 +645,16 @@ impl eframe::App for App {
             self.controls(&mut bottom);
         });
         self.result_modal(&ctx);
+        self.login_modal(&ctx);
         self.upd.modal(&ctx, &mut self.prefs.update_seen);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, eframe::APP_KEY, &self.prefs);
+    }
+
+    fn on_exit(&mut self) {
+        colab::close_detached();
     }
 }
 

@@ -66,19 +66,16 @@ impl Res {
 pub const FORMATS: [&str; 2] = ["png", "jpg"];
 pub const EXTS: [&str; 7] = ["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"];
 
-fn is_image(p: &Path) -> bool {
-    p.is_file() && p.extension().is_some_and(|e| EXTS.contains(&e.to_string_lossy().to_lowercase().as_str()))
-}
-
-/// File ảnh + ảnh trong thư mục (1 cấp)
-pub fn collect(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+/// File có đuôi trong exts + file như vậy trong thư mục (1 cấp)
+pub fn collect(paths: impl IntoIterator<Item = PathBuf>, exts: &[&str]) -> Vec<PathBuf> {
+    let hit = |p: &Path| p.is_file() && p.extension().is_some_and(|e| exts.contains(&e.to_string_lossy().to_lowercase().as_str()));
     let mut out = vec![];
     for p in paths {
         if p.is_dir() {
-            let mut inner: Vec<PathBuf> = std::fs::read_dir(&p).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| is_image(p)).collect();
+            let mut inner: Vec<PathBuf> = std::fs::read_dir(&p).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| hit(p)).collect();
             inner.sort();
             out.extend(inner);
-        } else if is_image(&p) {
+        } else if hit(&p) {
             out.push(p);
         }
     }
@@ -116,6 +113,8 @@ pub enum Status {
     Wait,
     Download(f32),
     Work(f32),
+    /// Tên bước, tiến độ của bước
+    Step(String, f32),
     Done(PathBuf),
     Err(String),
 }

@@ -43,7 +43,7 @@ fn list_models() -> String {
 
 fn upscale(args: &Value, token: Option<&Value>) -> Result<String, String> {
     let paths = args["images"].as_array().ok_or("images is required")?.iter().filter_map(|v| v.as_str()).map(PathBuf::from);
-    let files = engine::collect(paths);
+    let files = engine::collect(paths, &engine::EXTS);
     if files.is_empty() {
         return Err("No image files found (png, jpg, webp, bmp, tif)".into());
     }

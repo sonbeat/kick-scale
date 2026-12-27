@@ -109,6 +109,17 @@ pub fn number(ui: &mut Ui, id: Id, v: &mut u32, min: u32, max: u32, suffix: &str
     ui.ctx().data_mut(|d| d.insert_temp(id, s));
 }
 
+/// Ô nhập chữ 1 dòng; true = bấm Enter
+pub fn text(ui: &mut Ui, v: &mut String, hint: &str) -> bool {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+    let bg = ui.painter().add(Shape::Noop);
+    let te = ui.put(r.shrink2(vec2(12.0, 0.0)), TextEdit::singleline(v).hint_text(RichText::new(hint).color(pal().muted)).frame(Frame::NONE).font(regular(14.0)).align(Align2::LEFT_CENTER));
+    let border = if te.has_focus() || te.hovered() { pal().accent } else { pal().field_border };
+    ui.painter().set(bg, Shape::rect_filled(r, 8, pal().field));
+    ui.painter().rect_stroke(r, 8, Stroke::new(1.0, border), StrokeKind::Inside);
+    te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+}
+
 /// Chọn 1 trong vài lựa chọn ngắn
 pub fn pills(ui: &mut Ui, options: &[&str], selected: &mut usize) -> bool {
     let mut changed = false;
