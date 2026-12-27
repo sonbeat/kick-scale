@@ -26,6 +26,8 @@ Cực cao trên RTX 5070 12 GB: 2K 27 giây, 3K 40 giây, 4K 66 giây, VRAM đ�
 
 Tab **Video** nâng video lên 1080p, 1440p hoặc 2160p bằng SeedVR2, giữ nguyên tiếng.
 
+Bấm **Xem thử**, kéo đến đoạn cần xem rồi nâng thử 1 khung để so trước/sau trước khi chạy cả video.
+
 | Model | Dung lượng | Máy này | Colab |
 |---|---|---|---|
 | [SeedVR2-3B](https://huggingface.co/numz/SeedVR2_comfyUI) | 6,8 GB | card NVIDIA hoặc Mac chip Apple RAM 16 GB | T4 (miễn phí), L4, A100 |
