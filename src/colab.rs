@@ -26,6 +26,8 @@ pub const MODELS: [(&str, &str, &str, u64); 2] = [
     ("SeedVR2-3B", "3b", "seedvr2_ema_3b", 6_783_018_808),
     ("SeedVR2-7B Sharp", "7b", "seedvr2_ema_7b_sharp", 16_479_334_424),
 ];
+/// VAE đi kèm model video
+pub const VAE: (&str, u64) = ("ema_vae_fp16.safetensors", 501_324_814);
 /// Đang giữ máy Colab
 static OPEN: AtomicBool = AtomicBool::new(false);
 /// Loại máy đang giữ
@@ -60,6 +62,10 @@ pub fn ready(model: usize) -> bool {
         let n = f.file_name().to_string_lossy().into_owned();
         n.starts_with(MODELS[model].2) && n.ends_with(".safetensors")
     })
+}
+
+pub fn vae_ready() -> bool {
+    weights().join(VAE.0).is_file()
 }
 
 fn uv() -> PathBuf {
@@ -474,7 +480,8 @@ fn report(l: &str, step: &mut dyn FnMut(&str, f32)) -> Option<Value> {
     let p = v["p"].as_f64().unwrap_or(0.0) as f32;
     match v["s"].as_str()? {
         "setup" => step("Cài SeedVR2", p),
-        "model" if p > 0.0 => step(if v["vae"] == true { "Tải VAE" } else { "Tải model" }, p),
+        "model" if v["vae"] == true => step("Tải VAE", p),
+        "model" if p > 0.0 => step("Tải model", p),
         "model" => step("Nạp model", 0.0),
         "run" => step(&v["left"].as_f64().map_or("Đang nâng".into(), |s| format!("Đang nâng · {}", left(s))), p),
         "done" | "error" => return Some(v),

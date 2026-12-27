@@ -594,26 +594,47 @@ impl App {
             })
         });
         let Some((t, f, vae)) = loading else { return };
-        // video tải 2 file, % theo từng file
-        let name = match (t, vae) {
-            (0, _) => MODELS[self.prefs.model].name.to_string(),
-            (_, false) => format!("{} · file 1/2", colab::MODELS[self.video_model()].0),
-            (_, true) => "VAE · file 2/2".into(),
-        };
-        let place = if t == 1 && !self.local() { "tải trên máy Colab" } else { "chỉ tải lần đầu" };
+        // (tên, dung lượng, % nếu đang tải, đã xong)
+        let mut files = vec![];
+        if t == 0 {
+            let m = &MODELS[self.prefs.model];
+            files.push((m.name, m.size(), Some(f), false));
+        } else {
+            let m = colab::MODELS[self.video_model()];
+            files.push((m.0, m.3, (!vae).then_some(f), vae));
+            if vae || !(self.local() && colab::vae_ready()) {
+                files.push(("VAE", colab::VAE.1, vae.then_some(f), false));
+            }
+        }
+        let place = if t == 1 && !self.local() { "Tải trên máy Colab" } else { "Chỉ tải lần đầu" };
         let frame = Frame::new().fill(pal().surface).stroke(Stroke::new(1.0, pal().outline)).corner_radius(12).inner_margin(Margin::same(24));
         Modal::new(Id::unique("download")).backdrop_color(Color32::from_black_alpha(150)).frame(frame).show(ctx, |ui| {
             ui.set_width(380.0);
-            ui.label(RichText::new("Đang tải model").font(semibold(20.0)).color(pal().text));
+            let title = if files.len() > 1 { format!("Đang tải {} file", files.len()) } else { "Đang tải model".into() };
+            ui.label(RichText::new(title).font(semibold(20.0)).color(pal().text));
             ui.add_space(6.0);
-            ui.label(RichText::new(format!("{name} · {place}")).font(regular(14.0)).color(pal().muted));
+            ui.label(RichText::new(place).font(regular(14.0)).color(pal().muted));
+            for &(name, size, at, done) in &files {
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{name} · {}", gb(size))).font(medium(14.0)).color(pal().text));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (text, color) = match at {
+                            Some(f) if f < 1.0 => (format!("{:.0}%", (f * 100.0).floor()), pal().text),
+                            Some(_) => ("Đang kiểm tra file…".into(), pal().text),
+                            None if done => (format!("{}  Xong", icon::CHECK_CIRCLE), pal().ok),
+                            None => ("Chờ".into(), pal().muted),
+                        };
+                        ui.label(RichText::new(text).font(medium(14.0)).color(color));
+                    });
+                });
+                ui.add_space(4.0);
+                let (r, _) = ui.allocate_exact_size(vec2(380.0, 8.0), Sense::hover());
+                let part = if done { 1.0 } else { at.unwrap_or(0.0).clamp(0.0, 1.0) };
+                ui.painter().rect_filled(r, 4, pal().field);
+                ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * part, r.height())), 4, if done { pal().ok } else { pal().accent });
+            }
             ui.add_space(16.0);
-            let (r, _) = ui.allocate_exact_size(vec2(380.0, 8.0), Sense::hover());
-            ui.painter().rect_filled(r, 4, pal().field);
-            ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * f.clamp(0.0, 1.0), r.height())), 4, pal().accent);
-            ui.add_space(8.0);
-            ui.label(RichText::new(if f < 1.0 { format!("{:.0}%", (f * 100.0).floor()) } else { "100% · đang kiểm tra file…".into() }).font(medium(14.0)).color(pal().text));
-            ui.add_space(12.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui::button(ui, "Huỷ", Kind::Ghost).clicked() {
                     self.q[t].cancel.store(true, Relaxed);
