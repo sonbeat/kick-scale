@@ -5,9 +5,9 @@ use serde_json::Value;
 use std::sync::mpsc;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-const API: &str = "https://api.github.com/repos/sonbeat/KICK-Scale/releases/latest";
+const API: &str = "https://api.github.com/repos/sonbeat/kick-scale/releases/latest";
 #[cfg(not(windows))]
-const PAGE: &str = "https://sonbeat.github.io/KICK-Scale/";
+const PAGE: &str = "https://sonbeat.github.io/kick-scale/";
 const GO: &str = if cfg!(windows) { "Cập nhật" } else { "Tải bản mới" };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -49,7 +49,7 @@ pub struct Updater {
 #[cfg(windows)]
 fn fetch(v: &str, tx: &mpsc::Sender<Get>, ctx: &Context) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
     use std::io::{Read, Write};
-    let r = ureq::get(format!("https://github.com/sonbeat/KICK-Scale/releases/download/v{v}/kickscale-setup.exe")).header("User-Agent", "kickscale").call()?;
+    let r = ureq::get(format!("https://github.com/sonbeat/kick-scale/releases/download/v{v}/kickscale-setup.exe")).header("User-Agent", "kickscale").call()?;
     let total = r.headers().get("content-length").and_then(|x| x.to_str().ok()?.parse::<f32>().ok()).unwrap_or(0.0);
     let path = std::env::temp_dir().join("kickscale-setup.exe");
     let mut f = std::fs::File::create(&path)?;
