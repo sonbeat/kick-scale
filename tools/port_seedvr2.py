@@ -499,7 +499,7 @@ Bản ONNX của [SeedVR2-3B](https://huggingface.co/ByteDance-Seed/SeedVR2-3B) 
 - `vae_dec.onnx`: z [1,16,h,w] (latent / 0.9152) → y [1,3,8h,8w]. fp32.
 - `dit.onnx` + `dit.onnx.data`: vid [1,h,w,33] (noise, latent·0.9152, 1) và chỉ mục/mask/RoPE của 2 kiểu cửa sổ → v [1,h,w,16]. Một bước t=1000, text embedding dương gốc đã gộp vào graph. fp16, norm tính fp32.
 
-Khác bản gốc: VAE nhân quả chạy 1 khung nên conv 3D thành conv 2D (khung đầu nhân bản ⇒ cộng nhân theo thời gian), DiT viết lại với hằng điều biến của t=1000 tính sẵn. Mã port: [port_seedvr2.py](https://github.com/sonbeat/kickscale/blob/main/tools/port_seedvr2.py), dùng trong app [KICK Scale](https://sonbeat.github.io/kickscale/).
+Khác bản gốc: VAE nhân quả chạy 1 khung nên conv 3D thành conv 2D (khung đầu nhân bản ⇒ cộng nhân theo thời gian), DiT viết lại với hằng điều biến của t=1000 tính sẵn. Mã port: [port_seedvr2.py](https://github.com/sonbeat/kick-scale/blob/main/tools/port_seedvr2.py), dùng trong app [KICK Scale](https://sonbeat.github.io/kick-scale/).
 
 Sai số so với PyTorch gốc chạy fp32 hoàn toàn (gốc ép attention bf16 cho flash-attn, lệch fp32 ~52 dB): DiT fp32 port 120 dB, fp16 port 56 dB, ONNX fp16 DirectML 50 dB (PSNR ảnh sau VAE).
 
