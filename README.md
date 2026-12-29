@@ -1,6 +1,6 @@
 # KICK Scale
 
-Phần mềm phóng to ảnh bằng AI, chạy ngay trên máy, miễn phí. Thả ảnh vào, chọn chất lượng và độ phân giải, bấm **Bắt đầu**.
+Phần mềm phóng to ảnh và nâng cấp video bằng AI, chạy ngay trên máy, miễn phí. Thả ảnh hoặc video vào, chọn chất lượng và độ phân giải, bấm **Bắt đầu**.
 
 Tải: **[sonbeat.github.io/kickscale](https://sonbeat.github.io/kickscale/)** (Windows; macOS Intel và chip Apple). App tự báo khi có bản mới.
 
