@@ -6,6 +6,12 @@
 <title>KICK Scale - Phóng to ảnh, nâng video bằng AI</title>
 <link rel="icon" href="icon.png">
 <meta name="description" content="Phóng to ảnh lên 3K, 4K và nâng video lên 1080p, 4K bằng AI, miễn phí.">
+<link rel="canonical" href="https://sonbeat.io.vn/kick-scale/">
+<meta property="og:title" content="KICK Scale - Phóng to ảnh, nâng video bằng AI">
+<meta property="og:description" content="Phóng to ảnh lên 3K, 4K và nâng video lên 1080p, 4K bằng AI, miễn phí.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://sonbeat.io.vn/kick-scale/">
+<meta property="og:image" content="https://sonbeat.io.vn/kick-scale/icon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:wght@400;500;600&display=swap">
@@ -48,6 +54,12 @@ footer a{color:inherit}
     </div>
   </div>
 </main>
-<footer>Miễn phí · Chạy trên máy · <a href="https://github.com/sonbeat/kick-scale">GitHub</a> · Model UltraSharpV2 © Kim2091</footer>
+<footer><span id="count"></span>Miễn phí · Chạy trên máy · <a href="https://github.com/sonbeat/kick-scale">GitHub</a> · Model UltraSharpV2 © Kim2091</footer>
+<script>
+fetch("https://sonbeat.io.vn/downloads.json").then(r => r.json()).then(counts => {
+  const n = counts["kick-scale"];
+  if (n) document.getElementById("count").textContent = n.toLocaleString("vi-VN") + " lượt tải · ";
+}).catch(() => {});
+</script>
 </body>
 </html>

@@ -7,7 +7,7 @@ use std::sync::mpsc;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const API: &str = "https://api.github.com/repos/sonbeat/kick-scale/releases/latest";
 #[cfg(not(windows))]
-const PAGE: &str = "https://sonbeat.github.io/kick-scale/";
+const PAGE: &str = "https://sonbeat.io.vn/kick-scale/";
 const GO: &str = if cfg!(windows) { "Cập nhật" } else { "Tải bản mới" };
 
 #[derive(Clone, Debug, PartialEq)]
